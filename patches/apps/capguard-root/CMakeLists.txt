@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.16.0)
+project(capguard-root C)
+
+find_package(musllibc REQUIRED)
+find_package(util_libs REQUIRED)
+find_package(seL4_libs REQUIRED)
+
+set(UserLinkerGCSections OFF CACHE BOOL "" FORCE)
+musllibc_setup_build_environment_with_sel4runtime()
+sel4_import_libsel4()
+util_libs_import_libraries()
+sel4_libs_import_libraries()
+
+file(GLOB static src/*.c)
+add_executable(capguard-root EXCLUDE_FROM_ALL ${static})
+target_link_libraries(
+    capguard-root
+    PUBLIC
+        sel4_autoconf
+        muslc
+        sel4
+        sel4runtime
+        sel4muslcsys
+)
+target_compile_options(capguard-root PRIVATE -Werror -g)
+
+include(rootserver)
+DeclareRootserver(capguard-root)
