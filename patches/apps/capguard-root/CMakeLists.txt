@@ -21,6 +21,10 @@ target_link_libraries(
         sel4
         sel4runtime
         sel4muslcsys
+        sel4allocman
+        sel4vka
+        sel4utils
+        sel4platsupport
 )
 target_compile_options(capguard-root PRIVATE -Werror -g)
 
