@@ -11,8 +11,14 @@ sel4_import_libsel4()
 util_libs_import_libraries()
 sel4_libs_import_libraries()
 
+add_subdirectory(../capguard-worker capguard-worker)
+
 file(GLOB static src/*.c)
-add_executable(capguard-root EXCLUDE_FROM_ALL ${static})
+
+include(cpio)
+MakeCPIO(archive.o "$<TARGET_FILE:capguard-worker>")
+
+add_executable(capguard-root EXCLUDE_FROM_ALL ${static} archive.o)
 target_link_libraries(
     capguard-root
     PUBLIC

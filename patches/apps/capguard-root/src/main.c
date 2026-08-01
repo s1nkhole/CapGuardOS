@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <assert.h>
 
 #include <sel4runtime.h>
@@ -11,7 +12,7 @@
 #include <sel4platsupport/io.h>
 
 #include <sel4utils/vspace.h>
-#include <sel4utils/thread.h>
+#include <sel4utils/process.h>
 
 #include <simple/simple.h>
 #include <simple-default/simple-default.h>
@@ -38,10 +39,6 @@ typedef struct capguard_env {
 } capguard_env_t;
 
 static capguard_env_t env;
-
-/* The endpoint our restricted worker thread will use to talk to us.
- * This cptr is valid in the ROOT TASK's cspace. */
-static seL4_CPtr root_endpoint;
 
 static void capguard_exit(int code)
 {
@@ -89,21 +86,6 @@ static void init_env(capguard_env_t *env, seL4_BootInfo *info)
     ZF_LOGF_IF(error, "Failed to initialise IO ops");
 }
 
-/* This is the entry point for our restricted worker thread.
- * It has ONLY a capability to root_endpoint - nothing else.
- * All it can do is send a message on that one channel. */
-static void worker_thread_entry(void)
-{
-    seL4_MessageInfo_t tag = seL4_MessageInfo_new(0, 0, 0, 1);
-    seL4_SetMR(0, 42);
-    seL4_Send(root_endpoint, tag);
-
-    /* Worker has nothing else to do - suspend itself. */
-    while (1) {
-        seL4_Yield();
-    }
-}
-
 int main(void)
 {
     sel4runtime_set_exit(capguard_exit);
@@ -117,43 +99,54 @@ int main(void)
     init_env(&env, info);
     printf("Allocator, VKA and VSpace initialised.\n");
 
-    /* --- Step 1: create the IPC endpoint --- */
+    /* --- Step 1: create the IPC endpoint (lives in ROOT TASK's cspace) --- */
     vka_object_t ep_object;
     int error = vka_alloc_endpoint(&env.vka, &ep_object);
     ZF_LOGF_IF(error, "Failed to allocate endpoint");
-    root_endpoint = ep_object.cptr;
     printf("Created IPC endpoint.\n");
 
-    /* --- Step 2: create the restricted worker thread --- */
-    sel4utils_thread_t worker;
-    sel4utils_thread_config_t config = thread_config_default(
-        &env.simple, simple_get_cnode(&env.simple),
-        seL4_NilData, seL4_CapNull, seL4_MaxPrio - 1);
+    /* --- Step 2: configure a fully isolated child process ---
+     * This creates a brand new, separate CSpace and VSpace for
+     * "capguard-worker", loaded from the CPIO archive. The child
+     * has NOTHING in its address space or capability space by
+     * default - it is a blank slate. */
+    sel4utils_process_t worker_process;
+    error = sel4utils_configure_process(&worker_process, &env.vka,
+                                         &env.vspace, "capguard-worker");
+    ZF_LOGF_IF(error, "Failed to configure capguard-worker process");
+    printf("Configured isolated worker process (own cspace + vspace).\n");
 
-    error = sel4utils_configure_thread_config(&env.vka, &env.vspace,
-                                               &env.vspace, config, &worker);
-    ZF_LOGF_IF(error, "Failed to configure worker thread");
+    /* --- Step 3: grant the child EXACTLY ONE capability - the
+     * endpoint - and nothing else. The kernel decides which slot
+     * it lands in; we pass that slot number to the child via argv,
+     * since the child cannot otherwise know where to find it. */
+    seL4_CPtr child_ep_slot = sel4utils_copy_cap_to_process(&worker_process,
+                                                             &env.vka,
+                                                             ep_object.cptr);
+    printf("Granted worker exactly one capability (endpoint) at child slot %lu.\n",
+           (unsigned long) child_ep_slot);
 
-    /* NOTE: because we're using sel4utils_configure_thread_config with
-     * the SAME cspace/cnode as root task here (seL4_CapNull for a
-     * fresh cspace is a follow-up refinement), the isolation in THIS
-     * version is about capability USE, not yet a fully separate CSpace.
-     * We will tighten this to a dedicated, minimal CSpace in the next
-     * iteration - flagged as a known simplification for now. */
+    char slot_str[32];
+    snprintf(slot_str, sizeof(slot_str), "%lu", (unsigned long) child_ep_slot);
+    char *worker_argv[] = { "capguard-worker", slot_str };
 
-    printf("Created worker thread (shares root task's cspace for now).\n");
+    /* --- Step 4: start the isolated worker process.
+     * Using the "_v" variant because our worker is built with the
+     * standard musllibc/sel4runtime startup (_start), which expects
+     * a full System V ABI stack (argv/envp/auxv), not a bare
+     * (argc, argv) call. */
+    error = sel4utils_spawn_process_v(&worker_process, &env.vka, &env.vspace,
+                                       2, worker_argv, 1);
+    ZF_LOGF_IF(error, "Failed to spawn capguard-worker process");
+    printf("Worker process started (isolated: own cspace, own vspace).\n");
 
-    /* --- Step 3: start the worker thread --- */
-    error = sel4utils_start_thread(&worker, (sel4utils_thread_entry_fn) worker_thread_entry,
-                                    NULL, NULL, 1);
-    ZF_LOGF_IF(error, "Failed to start worker thread");
-
-    /* --- Step 4: receive the message from the worker --- */
+    /* --- Step 5: receive the message from the isolated worker --- */
     seL4_Word sender_badge;
-    seL4_MessageInfo_t reply_tag = seL4_Recv(root_endpoint, &sender_badge);
+    seL4_Recv(ep_object.cptr, &sender_badge);
     seL4_Word received_value = seL4_GetMR(0);
 
-    printf("Root task received message from worker: %lu\n", (unsigned long) received_value);
+    printf("Root task received message from ISOLATED worker: %lu\n",
+           (unsigned long) received_value);
     printf("CapGuardOS is alive.\n");
 
     return 0;
