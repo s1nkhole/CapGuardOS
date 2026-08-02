@@ -162,10 +162,32 @@ int main(void)
     printf("CapGuardOS is alive - now with real serial I/O.\n");
 
     printf("\nCapGuardOS shell - type 'help' for commands\n");
-    printf("capguard> ");
 
-    char line_buf[128];
+    #define SHELL_LINE_MAX 128
+    #define HISTORY_MAX 16
+
+    char line_buf[SHELL_LINE_MAX];
     int line_len = 0;
+    int cursor_pos = 0;
+
+    char history[HISTORY_MAX][SHELL_LINE_MAX];
+    int history_count = 0;
+    int history_pos = 0; /* index into history when browsing with up/down */
+
+    const char *PROMPT = "capguard> ";
+
+    /* Redraw the current line from scratch: return to column 0,
+     * clear to end of line, print prompt + buffer, then reposition
+     * the cursor to cursor_pos. */
+    void redraw_line(void) {
+        printf("\r\x1b[K%s%s", PROMPT, line_buf);
+        int move_left = line_len - cursor_pos;
+        for (int i = 0; i < move_left; i++) {
+            printf("\x1b[D");
+        }
+    }
+
+    printf("%s", PROMPT);
 
     while (1) {
         int c = __arch_getchar();
@@ -173,17 +195,62 @@ int main(void)
             continue;
         }
 
+        if (c == 0x1b) {
+            /* Escape sequence: expect '[' then a letter. */
+            int c1 = __arch_getchar();
+            if (c1 != '[') {
+                continue;
+            }
+            int c2 = __arch_getchar();
+
+            if (c2 == 'A') {
+                /* Up arrow: go to older history entry. */
+                if (history_count > 0 && history_pos > 0) {
+                    history_pos--;
+                    strcpy(line_buf, history[history_pos]);
+                    line_len = strlen(line_buf);
+                    cursor_pos = line_len;
+                    redraw_line();
+                }
+            } else if (c2 == 'B') {
+                /* Down arrow: go to newer history entry (or blank). */
+                if (history_pos < history_count - 1) {
+                    history_pos++;
+                    strcpy(line_buf, history[history_pos]);
+                    line_len = strlen(line_buf);
+                    cursor_pos = line_len;
+                    redraw_line();
+                } else if (history_pos == history_count - 1) {
+                    history_pos++;
+                    line_buf[0] = '\0';
+                    line_len = 0;
+                    cursor_pos = 0;
+                    redraw_line();
+                }
+            } else if (c2 == 'C') {
+                /* Right arrow */
+                if (cursor_pos < line_len) {
+                    cursor_pos++;
+                    printf("\x1b[C");
+                }
+            } else if (c2 == 'D') {
+                /* Left arrow */
+                if (cursor_pos > 0) {
+                    cursor_pos--;
+                    printf("\x1b[D");
+                }
+            }
+            continue;
+        }
+
         if (c == '\r' || c == '\n') {
             putchar('\n');
             line_buf[line_len] = '\0';
 
-            /* Trim trailing spaces so "whoami " matches "whoami". */
             while (line_len > 0 && line_buf[line_len - 1] == ' ') {
                 line_len--;
                 line_buf[line_len] = '\0';
             }
-
-            /* Trim leading spaces so "   whoami" matches "whoami" too. */
             char *trimmed = line_buf;
             while (*trimmed == ' ') {
                 trimmed++;
@@ -210,17 +277,40 @@ int main(void)
                 printf("Unknown command: %s (type 'help')\n", line_buf);
             }
 
-            line_len = 0;
-            printf("capguard> ");
-        } else if (c == 127 || c == 8) {
-            /* backspace/delete */
             if (line_len > 0) {
-                line_len--;
-                printf("\b \b");
+                if (history_count < HISTORY_MAX) {
+                    strcpy(history[history_count], line_buf);
+                    history_count++;
+                } else {
+                    /* Drop oldest, shift everything down. */
+                    for (int i = 1; i < HISTORY_MAX; i++) {
+                        strcpy(history[i - 1], history[i]);
+                    }
+                    strcpy(history[HISTORY_MAX - 1], line_buf);
+                }
+                history_pos = history_count;
             }
-        } else if (line_len < (int)(sizeof(line_buf) - 1)) {
-            line_buf[line_len++] = (char) c;
-            putchar(c);
+
+            line_len = 0;
+            cursor_pos = 0;
+            printf("%s", PROMPT);
+        } else if (c == 127 || c == 8) {
+            /* backspace: remove character BEFORE cursor_pos */
+            if (cursor_pos > 0) {
+                memmove(&line_buf[cursor_pos - 1], &line_buf[cursor_pos], line_len - cursor_pos);
+                line_len--;
+                cursor_pos--;
+                line_buf[line_len] = '\0';
+                redraw_line();
+            }
+        } else if (line_len < SHELL_LINE_MAX - 1) {
+            /* insert character at cursor_pos */
+            memmove(&line_buf[cursor_pos + 1], &line_buf[cursor_pos], line_len - cursor_pos);
+            line_buf[cursor_pos] = (char) c;
+            line_len++;
+            cursor_pos++;
+            line_buf[line_len] = '\0';
+            redraw_line();
         }
     }
 
