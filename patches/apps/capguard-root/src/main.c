@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <assert.h>
 
 #include <sel4runtime.h>
@@ -116,7 +117,11 @@ int main(void)
         while (1);
     }
 
-    /* From here on, printf/getchar use the REAL serial device. */
+    /* From here on, printf/getchar use the REAL serial device.
+     * Disable stdout buffering so each typed character is echoed
+     * immediately, instead of waiting for a newline or full buffer. */
+    setvbuf(stdout, NULL, _IONBF, 0);
+
     printf("\n");
     printf("CapGuardOS root task started (REAL serial output)\n");
     printf("====================================================\n");
@@ -156,15 +161,66 @@ int main(void)
            (unsigned long) received_value);
     printf("CapGuardOS is alive - now with real serial I/O.\n");
 
-    printf("\nType something (echo test):\n");
+    printf("\nCapGuardOS shell - type 'help' for commands\n");
+    printf("capguard> ");
+
+    char line_buf[128];
+    int line_len = 0;
+
     while (1) {
         int c = __arch_getchar();
         if (c == EOF) {
             continue;
         }
-        putchar(c);
-        if (c == '\r') {
+
+        if (c == '\r' || c == '\n') {
             putchar('\n');
+            line_buf[line_len] = '\0';
+
+            /* Trim trailing spaces so "whoami " matches "whoami". */
+            while (line_len > 0 && line_buf[line_len - 1] == ' ') {
+                line_len--;
+                line_buf[line_len] = '\0';
+            }
+
+            /* Trim leading spaces so "   whoami" matches "whoami" too. */
+            char *trimmed = line_buf;
+            while (*trimmed == ' ') {
+                trimmed++;
+            }
+            if (trimmed != line_buf) {
+                memmove(line_buf, trimmed, strlen(trimmed) + 1);
+                line_len = strlen(line_buf);
+            }
+
+            if (line_len == 0) {
+                /* empty line, just reprint prompt */
+            } else if (strcmp(line_buf, "help") == 0) {
+                printf("Available commands:\n");
+                printf("  help          - show this message\n");
+                printf("  whoami        - show which process you are talking to\n");
+                printf("  echo <text>   - print back <text>\n");
+            } else if (strcmp(line_buf, "whoami") == 0) {
+                printf("capguard-root (rootserver, full capability set)\n");
+            } else if (strncmp(line_buf, "echo ", 5) == 0) {
+                printf("%s\n", line_buf + 5);
+            } else if (strncmp(line_buf, "echo", 4) == 0 && line_buf[4] == '\0') {
+                printf("\n");
+            } else {
+                printf("Unknown command: %s (type 'help')\n", line_buf);
+            }
+
+            line_len = 0;
+            printf("capguard> ");
+        } else if (c == 127 || c == 8) {
+            /* backspace/delete */
+            if (line_len > 0) {
+                line_len--;
+                printf("\b \b");
+            }
+        } else if (line_len < (int)(sizeof(line_buf) - 1)) {
+            line_buf[line_len++] = (char) c;
+            putchar(c);
         }
     }
 
