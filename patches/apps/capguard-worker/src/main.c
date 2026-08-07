@@ -24,7 +24,6 @@ int main(int argc, char *argv[])
 
     seL4_CPtr endpoint = (seL4_CPtr) strtoul(argv[1], NULL, 10);
 
-    seL4_DebugPutString("capguard-worker: echo service ready, waiting for requests\n");
 
     seL4_Word sender_badge;
     seL4_MessageInfo_t request_tag = seL4_Recv(endpoint, &sender_badge);
