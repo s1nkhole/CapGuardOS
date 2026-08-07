@@ -153,12 +153,10 @@ int main(void)
     ZF_LOGF_IF(error, "Failed to spawn capguard-worker process");
     printf("Worker process started (isolated: own cspace, own vspace).\n");
 
-    seL4_Word sender_badge;
-    seL4_Recv(ep_object.cptr, &sender_badge);
-    seL4_Word received_value = seL4_GetMR(0);
-
-    printf("Root task received message from ISOLATED worker: %lu\n",
-           (unsigned long) received_value);
+    /* No initial handshake message anymore - capguard-worker is now
+     * a persistent echo service that blocks in seL4_Recv immediately,
+     * waiting for the shell to send the first echo request via
+     * seL4_Call. The old one-shot "send 42 on startup" demo is gone. */
     printf("CapGuardOS is alive - now with real serial I/O.\n");
 
     printf("\nCapGuardOS shell - type 'help' for commands\n");
@@ -270,7 +268,31 @@ int main(void)
             } else if (strcmp(line_buf, "whoami") == 0) {
                 printf("capguard-root (rootserver, full capability set)\n");
             } else if (strncmp(line_buf, "echo ", 5) == 0) {
-                printf("%s\n", line_buf + 5);
+                const char *text = line_buf + 5;
+                size_t text_len = strlen(text);
+                if (text_len > 100) {
+                    text_len = 100;
+                }
+
+                seL4_SetMR(0, (seL4_Word) text_len);
+                for (size_t i = 0; i < text_len; i++) {
+                    seL4_SetMR(1 + i, (seL4_Word) text[i]);
+                }
+                seL4_MessageInfo_t call_tag = seL4_MessageInfo_new(0, 0, 0, text_len + 1);
+                seL4_MessageInfo_t reply_tag = seL4_Call(ep_object.cptr, call_tag);
+                (void) reply_tag;
+
+                seL4_Word reply_len = seL4_GetMR(0);
+                if (reply_len > 100) {
+                    reply_len = 100;
+                }
+                char reply_buf[128];
+                for (seL4_Word i = 0; i < reply_len; i++) {
+                    reply_buf[i] = (char) seL4_GetMR(1 + i);
+                }
+                reply_buf[reply_len] = '\0';
+
+                printf("%s\n", reply_buf);
             } else if (strncmp(line_buf, "echo", 4) == 0 && line_buf[4] == '\0') {
                 printf("\n");
             } else {
