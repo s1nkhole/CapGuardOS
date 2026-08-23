@@ -4,63 +4,98 @@
 The root task is a dispatcher only: it bootstraps the allocator/vka/vspace,
 creates all other components, and grants each one the minimal set of
 capabilities it needs to do its job. It performs no application logic
-itself. All real work (console I/O, command parsing, utilities, storage)
-lives in isolated components with minimal capability sets.
+itself and holds no capability to the serial device. All real work
+(console I/O, command parsing, utilities, storage) lives in isolated
+components with minimal capability sets.
 
-## Layers
+## Layers (current state)
 
 seL4 kernel (formally verified, untouched)
         |
-capguard-root (root task / dispatcher)
-  - owns: allocator, vka, vspace
-  - owns: capability to the serial device (until moved to console)
-  - creates all other components
-  - routes IPC between shell and utilities
+capguard-root (root task / pure dispatcher)
+  - owns: allocator, vka, vspace, all master capabilities
+  - creates every other component, grants minimal capabilities, then
+    suspends its own TCB (seL4_TCB_Suspend) - performs NO further
+    work and is entirely out of the scheduling picture afterwards
         |
-   +----+-----------+-----------+----------------+
-   |                |           |                |
-capguard-console  capguard-shell  echo        (future:
-(owns serial)    (no serial cap) (isolated)   storage, net, crypto)
+   +----+-----------+-----------------------------+
+   |                |                              |
+capguard-console  capguard-worker (echo)      capguard-shell
+(owns UART frame  (isolated, one endpoint      (no serial cap, no
+ + one endpoint)   to shell)                    allocator/vka/vspace;
+                                                 owns endpoint to
+                                                 console + endpoint
+                                                 to worker)
 
-## Components (target state)
+## Components (current implementation)
 
-- capguard-console: the only component with a capability to the
-  serial device. Reads/writes raw bytes on request via IPC. No parsing.
-- capguard-shell: has no serial capability. Receives input via IPC
-  from capguard-console, parses commands, dispatches requests to
-  utilities via IPC, sends output back to capguard-console.
-- utilities (echo, later ls/cat/storage): each has a capability
-  to exactly one endpoint used to talk to capguard-shell. No access to
-  serial, no access to each other.
+- **capguard-root**: pure dispatcher. Bootstraps allocator/vka/vspace,
+  retypes the UART's physical page into a Frame capability, maps it
+  into capguard-console's vspace (not its own), spawns console/worker/
+  shell in that order, grants each the minimal capabilities below,
+  then calls seL4_TCB_Suspend(seL4_CapInitThreadTCB) on itself.
+- **capguard-console**: the ONLY component with access to the physical
+  UART (PL011 on qemu-arm-virt, mapped at a Frame given to it by root
+  at spawn time). Drives the UART registers directly - no platsupport,
+  no stdio. Serves PUTCHAR/GETCHAR requests over IPC in a persistent
+  seL4_Recv/seL4_ReplyRecv loop.
+- **capguard-worker**: the echo utility. One endpoint, granted by root.
+  Persistent seL4_Recv/seL4_ReplyRecv loop, echoes back whatever
+  characters it receives.
+- **capguard-shell**: application logic only - command parsing, line
+  editing (cursor movement, backspace, insert), command history.
+  Has NO serial capability and NO allocator/vka/vspace of its own.
+  Owns exactly two capabilities, both endpoints granted by root at
+  spawn time: one to capguard-console (all I/O), one to
+  capguard-worker (the echo utility). Cannot touch hardware even if
+  fully compromised.
 
-## Capability model per component
+## Capability model per component (current)
 
-| Component        | Has capability to                                   |
-|-------------------|------------------------------------------------------|
-| root task          | everything (allocator, vka, all endpoints)           |
-| capguard-console    | serial device, endpoint to shell                     |
-| capguard-shell     | endpoint to console, endpoint to each utility        |
-| echo               | endpoint to shell only                                |
-| storage (future)   | endpoint to shell only + its own backing memory       |
+| Component        | Has capability to                                          |
+|-------------------|--------------------------------------------------------------|
+| capguard-root       | everything (allocator, vka, all master capabilities)        |
+| capguard-console    | UART Frame (physical PL011 registers), endpoint to shell     |
+| capguard-worker     | endpoint to shell only                                        |
+| capguard-shell      | endpoint to console, endpoint to worker - NOTHING else        |
 
-## IPC protocol (v1, simplified)
+## IPC protocols (v1)
 
-Fixed-format messages via seL4_MessageInfo + machine registers:
-- MR0 = request type (1=read_char, 2=write_char, 3=run_echo, 4=run_ls, ...)
-- MR1..N = payload data
+**Console protocol** - fixed-format messages via seL4_MessageInfo + MRs:
+- MR0 = request type (1 = PUTCHAR, 2 = GETCHAR)
+- MR1 = character to write (PUTCHAR only)
+- Reply MR0 = 0 (ack) for PUTCHAR, or the received character for GETCHAR
 
-This is a deliberate simplification. Longer payloads (e.g. file
+**Echo protocol** - fixed-format messages via seL4_MessageInfo + MRs:
+- MR0 = length of text (0..100)
+- MR1..MRN = one character per register (the text itself)
+- Reply uses the exact same layout - length + characters back
+
+Both are a deliberate simplification. Longer payloads (e.g. file
 contents) will require a shared-memory transport in a later iteration.
+
+## A scheduling gotcha worth remembering
+
+seL4_Yield() only cycles the ready queue WITHIN the caller's own
+priority level - it does NOT block the caller. A "pure dispatcher"
+root task that finishes its work and loops on seL4_Yield() will starve
+any child spawned at a LOWER priority (the common default, since a
+parent cannot grant a priority higher than its own): root keeps
+re-entering the ready queue forever instead of ever truly yielding the
+CPU. The correct way for root to fully step aside is to suspend its
+own TCB: seL4_TCB_Suspend(seL4_CapInitThreadTCB). This bit us during
+Step B and cost a full isolated-console-plus-shell debugging session
+before the symptom (total silence, no kernel faults, no output at
+all) was traced back to this.
 
 ## Roadmap
 
-- Step A: extract serial into capguard-console; root task talks to it
-  via IPC (shell logic stays in root task for now)
-- Step B: extract shell logic out of root task into capguard-shell;
+- [x] Step A: extract serial into capguard-console
+- [x] Step B: extract shell logic out of root task into capguard-shell;
   root task becomes a pure dispatcher
-- Step C: extract echo into its own isolated process; shell calls it
-  via IPC instead of printf directly
-- Step D: simple in-memory filesystem as capguard-storage; ls/cat/write
+- [ ] Step C: ~~extract echo into its own isolated process~~ - already
+  done earlier (capguard-worker), kept here for roadmap history
+- [ ] Step D: simple in-memory filesystem as capguard-storage; ls/cat/write
 
 ## Explicitly out of scope for now
 - Networking, Tor, VM layer - deferred to year 2+
