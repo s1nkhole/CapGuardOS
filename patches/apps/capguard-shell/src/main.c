@@ -185,6 +185,7 @@ int main(int argc, char *argv[])
             } else if (strcmp(line_buf, "whoami") == 0) {
                 csl_print("capguard-shell (isolated process, no serial capability, "
                           "talks to console+echo via IPC only)\n");
+
             } else if (strncmp(line_buf, "echo ", 5) == 0) {
                 const char *text = line_buf + 5;
                 size_t text_len = strlen(text);

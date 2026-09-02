@@ -88,11 +88,46 @@ Step B and cost a full isolated-console-plus-shell debugging session
 before the symptom (total silence, no kernel faults, no output at
 all) was traced back to this.
 
+## Fault handling (supervisor loop)
+
+Root does not just spawn children and disappear - it stays alive as a
+fault supervisor. Every child (console, worker, shell) is configured
+with a BADGED copy of a single shared fault endpoint (badge 1/2/3
+respectively), minted via vka_mint_object() from root's own cspace.
+sel4utils_configure_process_custom() with process_config_fault_endpoint()
+lets us override the automatically-created fault endpoint with this
+badged one.
+
+If any child hits an unhandled kernel fault (bad memory access, illegal
+instruction, bad syscall, capability fault), the kernel itself sends a
+fault message on that badged endpoint. Root's fault supervisor loop
+(seL4_Recv on the endpoint) reads the badge to identify exactly which
+component crashed and the fault label to describe why, then logs it -
+all without the crash affecting any other component. This is verified:
+deliberately crashing capguard-shell (NULL pointer write) is correctly
+reported by root, while capguard-console and capguard-worker remain
+unaffected.
+
+MVP scope: root does not currently resume or restart a crashed
+component - the faulted thread stays suspended per seL4 semantics.
+Restart-on-crash is future work.
+
+## Explicit process priorities
+
+Console, worker, and shell are no longer spawned with sel4utils'
+default priority. capguard-console is given seL4_MaxPrio (it services
+real-time keyboard input); worker and shell get seL4_MaxPrio - 1. This
+was also the fix for a scheduling starvation bug found during Step B
+(see below) - explicit priorities make the intended scheduling
+relationship clear instead of relying on undocumented defaults.
+
 ## Roadmap
 
 - [x] Step A: extract serial into capguard-console
 - [x] Step B: extract shell logic out of root task into capguard-shell;
   root task becomes a pure dispatcher
+- [x] Fault handling: root supervises all children via badged fault
+  endpoints, explicit process priorities
 - [ ] Step C: ~~extract echo into its own isolated process~~ - already
   done earlier (capguard-worker), kept here for roadmap history
 - [ ] Step D: simple in-memory filesystem as capguard-storage; ls/cat/write
