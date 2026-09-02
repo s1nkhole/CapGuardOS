@@ -3,6 +3,8 @@
 #include <sel4/sel4.h>
 #include <sel4runtime.h>
 
+#include <capguard_ipc.h>
+
 /* capguard-console: the ONLY component with access to the physical
  * UART. It owns exactly two capabilities: an IPC endpoint, and a
  * Frame capability already mapped into its own vspace by root task
@@ -13,19 +15,14 @@
  * this isolated process does not have (and should not have). It
  * talks to the PL011 registers directly instead.
  *
- * IPC protocol v1 (console):
- * MR0 = request type: 1 = PUTCHAR, 2 = GETCHAR
- * MR1 = character to write (PUTCHAR only)
- * Reply MR0 = 0 for PUTCHAR (ack), or the received character for GETCHAR
- */
+ * This is the SERVER side of the console protocol defined in
+ * capguard_ipc.h (shared with clients like capguard-shell so the
+ * wire format can never silently drift between the two). */
 
 #define PL011_DR_OFFSET_WORDS  (0x00 / 4)
 #define PL011_FR_OFFSET_WORDS  (0x18 / 4)
 #define PL011_FR_RXFE          (1u << 4)  /* receive fifo empty */
 #define PL011_FR_TXFF          (1u << 5)  /* transmit fifo full */
-
-#define REQ_PUTCHAR 1
-#define REQ_GETCHAR 2
 
 static void uart_putchar(volatile uint32_t *uart, char c)
 {
@@ -61,11 +58,11 @@ int main(int argc, char *argv[])
     while (1) {
         seL4_Word req_type = seL4_GetMR(0);
 
-        if (req_type == REQ_PUTCHAR) {
+        if (req_type == CONSOLE_REQ_PUTCHAR) {
             char c = (char) seL4_GetMR(1);
             uart_putchar(uart, c);
             seL4_SetMR(0, 0);
-        } else if (req_type == REQ_GETCHAR) {
+        } else if (req_type == CONSOLE_REQ_GETCHAR) {
             int c;
             do {
                 c = uart_try_getchar(uart);

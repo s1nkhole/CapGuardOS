@@ -3,6 +3,7 @@ project(capguard-shell C)
 
 file(GLOB static src/*.c)
 add_executable(capguard-shell EXCLUDE_FROM_ALL ${static})
+target_include_directories(capguard-shell PRIVATE ../common/include)
 target_link_libraries(
     capguard-shell
     PUBLIC
