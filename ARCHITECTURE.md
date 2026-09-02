@@ -128,6 +128,8 @@ relationship clear instead of relying on undocumented defaults.
   root task becomes a pure dispatcher
 - [x] Fault handling: root supervises all children via badged fault
   endpoints, explicit process priorities
+- [x] Shared IPC client library (capguard_ipc.h): protocol constants
+  and client helpers in one place instead of duplicated per component
 - [ ] Step C: ~~extract echo into its own isolated process~~ - already
   done earlier (capguard-worker), kept here for roadmap history
 - [ ] Step D: simple in-memory filesystem as capguard-storage; ls/cat/write
