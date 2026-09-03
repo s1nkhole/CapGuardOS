@@ -7,26 +7,30 @@
 #include <capguard_ipc.h>
 
 /* capguard-shell: has NO capability to the serial device and NO
- * allocator/vka/vspace. It owns exactly two capabilities, both
+ * allocator/vka/vspace. It owns exactly three capabilities, all
  * granted by root at spawn time:
  *   - an endpoint to capguard-console (all keyboard/screen I/O)
  *   - an endpoint to capguard-worker (the echo utility)
+ *   - an endpoint to capguard-storage (the in-memory filesystem)
  * This process only ever does application-level work: parsing
  * commands and deciding which utility to call via IPC. It cannot
- * touch hardware directly even if compromised. All wire-protocol
- * details are handled by the shared capguard_ipc.h library. */
+ * touch hardware directly, and cannot read storage's memory except
+ * through the narrow LS/CAT/WRITE protocol - even if fully
+ * compromised. */
 
 static seL4_CPtr console_ep;
 static seL4_CPtr echo_ep;
+static seL4_CPtr storage_ep;
 
 int main(int argc, char *argv[])
 {
-    if (argc < 3) {
+    if (argc < 4) {
         return -1;
     }
 
     console_ep = (seL4_CPtr) strtoul(argv[1], NULL, 10);
     echo_ep = (seL4_CPtr) strtoul(argv[2], NULL, 10);
+    storage_ep = (seL4_CPtr) strtoul(argv[3], NULL, 10);
 
     capguard_print(console_ep, "\nCapGuardOS shell - type 'help' for commands\n");
 
@@ -120,12 +124,15 @@ int main(int argc, char *argv[])
                 /* empty line */
             } else if (strcmp(line_buf, "help") == 0) {
                 capguard_print(console_ep, "Available commands:\n");
-                capguard_print(console_ep, "  help          - show this message\n");
-                capguard_print(console_ep, "  whoami        - show which process you are talking to\n");
-                capguard_print(console_ep, "  echo <text>   - print back <text>\n");
+                capguard_print(console_ep, "  help              - show this message\n");
+                capguard_print(console_ep, "  whoami            - show which process you are talking to\n");
+                capguard_print(console_ep, "  echo <text>       - print back <text>\n");
+                capguard_print(console_ep, "  ls                - list files in isolated storage\n");
+                capguard_print(console_ep, "  cat <file>        - print contents of <file>\n");
+                capguard_print(console_ep, "  write <file> <t>  - write text <t> to <file>\n");
             } else if (strcmp(line_buf, "whoami") == 0) {
                 capguard_print(console_ep, "capguard-shell (isolated process, no serial capability, "
-                                            "talks to console+echo via IPC only)\n");
+                                            "talks to console+echo+storage via IPC only)\n");
             } else if (strncmp(line_buf, "echo ", 5) == 0) {
                 const char *text = line_buf + 5;
                 size_t text_len = strlen(text);
@@ -134,6 +141,39 @@ int main(int argc, char *argv[])
                 capguard_printf(console_ep, "%s\n", reply_buf);
             } else if (strncmp(line_buf, "echo", 4) == 0 && line_buf[4] == '\0') {
                 capguard_print(console_ep, "\n");
+            } else if (strcmp(line_buf, "ls") == 0) {
+                char listing[STORAGE_MAX_LS_LEN + 1];
+                capguard_storage_ls(storage_ep, listing);
+                if (listing[0] == '\0') {
+                    capguard_print(console_ep, "(no files)\n");
+                } else {
+                    capguard_printf(console_ep, "%s\n", listing);
+                }
+            } else if (strncmp(line_buf, "cat ", 4) == 0) {
+                const char *name = line_buf + 4;
+                char content[STORAGE_MAX_CONTENT_LEN + 1];
+                if (capguard_storage_cat(storage_ep, name, content)) {
+                    capguard_printf(console_ep, "%s\n", content);
+                } else {
+                    capguard_printf(console_ep, "cat: %s: no such file\n", name);
+                }
+            } else if (strncmp(line_buf, "write ", 6) == 0) {
+                char *rest = line_buf + 6;
+                char *space = strchr(rest, ' ');
+                if (space == NULL) {
+                    capguard_print(console_ep, "usage: write <file> <text>\n");
+                } else {
+                    *space = '\0';
+                    const char *name = rest;
+                    const char *content = space + 1;
+                    if (capguard_storage_write(storage_ep, name, content)) {
+                        capguard_printf(console_ep, "wrote %zu bytes to %s\n",
+                                        strlen(content), name);
+                    } else {
+                        capguard_print(console_ep, "write: failed "
+                                        "(name/content too long, or storage full)\n");
+                    }
+                }
             } else {
                 capguard_printf(console_ep, "Unknown command: %s (type 'help')\n", line_buf);
             }

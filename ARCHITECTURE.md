@@ -130,9 +130,12 @@ relationship clear instead of relying on undocumented defaults.
   endpoints, explicit process priorities
 - [x] Shared IPC client library (capguard_ipc.h): protocol constants
   and client helpers in one place instead of duplicated per component
-- [ ] Step C: ~~extract echo into its own isolated process~~ - already
+- [x] Step C: ~~extract echo into its own isolated process~~ - already
   done earlier (capguard-worker), kept here for roadmap history
-- [ ] Step D: simple in-memory filesystem as capguard-storage; ls/cat/write
+- [x] Step D: simple in-memory filesystem as capguard-storage;
+  ls/cat/write, badge 4, capability to shell only, own fixed-size
+  in-memory file table (max 8 files, invisible to every other
+  component except through the narrow protocol)
 
 ## Explicitly out of scope for now
 - Networking, Tor, VM layer - deferred to year 2+

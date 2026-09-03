@@ -26,11 +26,11 @@
  * allocator/vka/vspace, creates every other component, grants each
  * one the minimal set of capabilities it needs, then stays alive
  * ONLY to watch for crashes: it holds a badged fault endpoint for
- * every child, so if any isolated component (console, worker, or
- * shell) hits an unhandled fault, root is notified by the kernel
- * itself and can report which component died and why - without
- * that crash bringing down the rest of the system. Root performs no
- * other application logic and has no serial capability. */
+ * every child, so if any isolated component hits an unhandled fault,
+ * root is notified by the kernel itself and can report which
+ * component died and why - without that crash bringing down the rest
+ * of the system. Root performs no other application logic and has no
+ * serial capability. */
 
 #define ALLOCATOR_STATIC_POOL_SIZE ((1 << seL4_PageBits) * 20)
 static char allocator_mem_pool[ALLOCATOR_STATIC_POOL_SIZE];
@@ -52,11 +52,11 @@ static capguard_env_t env;
 
 /* Badges identifying which component a fault came from. Badge 0 is
  * reserved by seL4 semantics (an unbadged cap sends badge 0), so we
- * start numbering from 1 to keep every real component distinguishable
- * from "no badge set". */
+ * start numbering from 1. */
 #define FAULT_BADGE_CONSOLE 1
 #define FAULT_BADGE_WORKER  2
 #define FAULT_BADGE_SHELL   3
+#define FAULT_BADGE_STORAGE 4
 
 static char *fault_badge_name(seL4_Word badge)
 {
@@ -64,14 +64,14 @@ static char *fault_badge_name(seL4_Word badge)
     case FAULT_BADGE_CONSOLE: return "capguard-console";
     case FAULT_BADGE_WORKER:  return "capguard-worker";
     case FAULT_BADGE_SHELL:   return "capguard-shell";
+    case FAULT_BADGE_STORAGE: return "capguard-storage";
     default:                  return "UNKNOWN component";
     }
 }
 
 /* Prints a short, human-readable label for the fault type carried in
  * a fault seL4_MessageInfo_t label. These labels are defined by the
- * kernel's fault ABI (seL4_Fault_*). We keep this minimal - just
- * enough to tell a page fault from other fault classes at a glance. */
+ * kernel's fault ABI (seL4_Fault_*). */
 static char *fault_label_name(seL4_Word label)
 {
     switch (label) {
@@ -137,13 +137,8 @@ int main(void)
     init_env(&env, info);
     seL4_DebugPutString("root: allocator/vka/vspace ready\n");
 
-    /* --- Create the shared supervisor fault endpoint, and mint one
-     * badged capability per child. Root keeps the unbadged original
-     * for itself (to seL4_Recv on), and each child gets a copy that
-     * is BADGED at the point it is minted - sel4utils_configure_
-     * process later copies this capability into the child's cspace
-     * via a plain seL4_CNode_Copy, which preserves the badge that
-     * was already set on the source capability. --- */
+    /* --- Shared supervisor fault endpoint + one badged capability
+     * per child (badges minted in root's own cspace). --- */
     vka_object_t fault_ep_object;
     int error = vka_alloc_endpoint(&env.vka, &fault_ep_object);
     if (error) {
@@ -151,7 +146,7 @@ int main(void)
         while (1);
     }
 
-    cspacepath_t console_fault_path, worker_fault_path, shell_fault_path;
+    cspacepath_t console_fault_path, worker_fault_path, shell_fault_path, storage_fault_path;
     error = vka_mint_object(&env.vka, &fault_ep_object, &console_fault_path,
                              seL4_AllRights, FAULT_BADGE_CONSOLE);
     ZF_LOGF_IF(error, "Failed to mint console fault cap");
@@ -161,15 +156,18 @@ int main(void)
     error = vka_mint_object(&env.vka, &fault_ep_object, &shell_fault_path,
                              seL4_AllRights, FAULT_BADGE_SHELL);
     ZF_LOGF_IF(error, "Failed to mint shell fault cap");
+    error = vka_mint_object(&env.vka, &fault_ep_object, &storage_fault_path,
+                             seL4_AllRights, FAULT_BADGE_STORAGE);
+    ZF_LOGF_IF(error, "Failed to mint storage fault cap");
 
     vka_object_t console_fault_ep = { .cptr = console_fault_path.capPtr };
     vka_object_t worker_fault_ep  = { .cptr = worker_fault_path.capPtr };
     vka_object_t shell_fault_ep   = { .cptr = shell_fault_path.capPtr };
+    vka_object_t storage_fault_ep = { .cptr = storage_fault_path.capPtr };
 
     seL4_DebugPutString("root: supervisor fault endpoint ready, badged caps minted\n");
 
-    /* --- Spawn capguard-console: UART frame + one I/O endpoint,
-     * fault handler set to the badged console fault cap --- */
+    /* --- Spawn capguard-console --- */
     vka_object_t uart_frame;
     error = vka_alloc_frame_at(&env.vka, seL4_PageBits, UART_PADDR, &uart_frame);
     if (error) {
@@ -220,8 +218,7 @@ int main(void)
     }
     seL4_DebugPutString("root: capguard-console spawned\n");
 
-    /* --- Spawn capguard-worker (echo utility), fault handler set to
-     * the badged worker fault cap --- */
+    /* --- Spawn capguard-worker (echo utility) --- */
     vka_object_t echo_ep_object;
     error = vka_alloc_endpoint(&env.vka, &echo_ep_object);
     if (error) {
@@ -256,8 +253,43 @@ int main(void)
     }
     seL4_DebugPutString("root: capguard-worker spawned\n");
 
-    /* --- Spawn capguard-shell: endpoints to console + worker,
-     * fault handler set to the badged shell fault cap --- */
+    /* --- Spawn capguard-storage (in-memory filesystem) --- */
+    vka_object_t storage_ep_object;
+    error = vka_alloc_endpoint(&env.vka, &storage_ep_object);
+    if (error) {
+        seL4_DebugPutString("root: FAILED to allocate storage endpoint\n");
+        while (1);
+    }
+
+    sel4utils_process_config_t storage_config = process_config_default_simple(
+        &env.simple, "capguard-storage", seL4_MaxPrio - 1);
+    storage_config = process_config_fault_endpoint(storage_config, storage_fault_ep);
+
+    sel4utils_process_t storage_process;
+    error = sel4utils_configure_process_custom(&storage_process, &env.vka,
+                                                &env.vspace, storage_config);
+    if (error) {
+        seL4_DebugPutString("root: FAILED to configure capguard-storage\n");
+        while (1);
+    }
+
+    seL4_CPtr storage_child_ep_slot = sel4utils_copy_cap_to_process(
+        &storage_process, &env.vka, storage_ep_object.cptr);
+
+    char storage_ep_str[32];
+    snprintf(storage_ep_str, sizeof(storage_ep_str), "%lu", (unsigned long) storage_child_ep_slot);
+    char *storage_argv[] = { "capguard-storage", storage_ep_str };
+
+    error = sel4utils_spawn_process_v(&storage_process, &env.vka, &env.vspace,
+                                       2, storage_argv, 1);
+    if (error) {
+        seL4_DebugPutString("root: FAILED to spawn capguard-storage\n");
+        while (1);
+    }
+    seL4_DebugPutString("root: capguard-storage spawned\n");
+
+    /* --- Spawn capguard-shell: endpoints to console + worker +
+     * storage, fault handler set to the badged shell fault cap --- */
     sel4utils_process_config_t shell_config = process_config_default_simple(
         &env.simple, "capguard-shell", seL4_MaxPrio - 1);
     shell_config = process_config_fault_endpoint(shell_config, shell_fault_ep);
@@ -274,30 +306,30 @@ int main(void)
         &shell_process, &env.vka, console_ep_object.cptr);
     seL4_CPtr shell_echo_ep_slot = sel4utils_copy_cap_to_process(
         &shell_process, &env.vka, echo_ep_object.cptr);
+    seL4_CPtr shell_storage_ep_slot = sel4utils_copy_cap_to_process(
+        &shell_process, &env.vka, storage_ep_object.cptr);
 
     char shell_console_ep_str[32];
     char shell_echo_ep_str[32];
+    char shell_storage_ep_str[32];
     snprintf(shell_console_ep_str, sizeof(shell_console_ep_str), "%lu",
              (unsigned long) shell_console_ep_slot);
     snprintf(shell_echo_ep_str, sizeof(shell_echo_ep_str), "%lu",
              (unsigned long) shell_echo_ep_slot);
-    char *shell_argv[] = { "capguard-shell", shell_console_ep_str, shell_echo_ep_str };
+    snprintf(shell_storage_ep_str, sizeof(shell_storage_ep_str), "%lu",
+             (unsigned long) shell_storage_ep_slot);
+    char *shell_argv[] = { "capguard-shell", shell_console_ep_str,
+                            shell_echo_ep_str, shell_storage_ep_str };
 
     error = sel4utils_spawn_process_v(&shell_process, &env.vka, &env.vspace,
-                                       3, shell_argv, 1);
+                                       4, shell_argv, 1);
     if (error) {
         seL4_DebugPutString("root: FAILED to spawn capguard-shell\n");
         while (1);
     }
     seL4_DebugPutString("root: capguard-shell spawned - entering fault supervisor loop\n");
 
-    /* --- Fault supervisor loop. Root never touches the console
-     * again from this point on - it only listens for kernel-
-     * generated fault messages on the (unbadged) master fault
-     * endpoint. Every badged copy handed to a child arrives here
-     * tagged with that child's badge, letting us identify exactly
-     * which isolated component crashed, without that crash
-     * affecting the other two components at all. --- */
+    /* --- Fault supervisor loop. --- */
     while (1) {
         seL4_Word badge;
         seL4_MessageInfo_t fault_tag = seL4_Recv(fault_ep_object.cptr, &badge);
@@ -309,10 +341,6 @@ int main(void)
         seL4_DebugPutString(fault_label_name(label));
         seL4_DebugPutString("\n");
         seL4_DebugPutString("root: [FAULT SUPERVISOR] rest of the system remains isolated and running.\n");
-
-        /* We do not reply: a faulted thread stays suspended until
-         * explicitly resumed (or never, in this MVP). Future work:
-         * decide per-component whether to restart it. */
     }
 
     return 0;

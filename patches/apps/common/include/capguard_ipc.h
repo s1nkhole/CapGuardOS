@@ -6,12 +6,12 @@
 #include <stddef.h>
 
 /* Shared IPC library for CapGuardOS components. Any isolated process
- * holding an endpoint capability to capguard-console or
- * capguard-worker can include this header to talk to them, instead
- * of reimplementing the wire protocol. Server-side implementations
- * (capguard-console/src/main.c, capguard-worker/src/main.c) also
- * include this header so the protocol constants live in exactly one
- * place and can never silently drift between client and server. */
+ * holding an endpoint capability to capguard-console, capguard-worker,
+ * or capguard-storage can include this header to talk to them,
+ * instead of reimplementing the wire protocol. Server-side
+ * implementations also include this header so the protocol constants
+ * live in exactly one place and can never silently drift between
+ * client and server. */
 
 /* --- Console protocol (v1) ---
  * MR0 = request type (CONSOLE_REQ_PUTCHAR or CONSOLE_REQ_GETCHAR)
@@ -88,4 +88,112 @@ static inline void capguard_echo_call(seL4_CPtr echo_ep, const char *text,
         reply_buf[i] = (char) seL4_GetMR(1 + i);
     }
     reply_buf[reply_len] = '\0';
+}
+
+/* --- Storage protocol (v1) ---
+ * A simple in-memory filesystem service. All three request types
+ * share MR0 as the request type discriminant.
+ *
+ * LS:    MR0 = STORAGE_REQ_LS. No further request payload.
+ *        Reply: MR0 = length of listing text, MR1.. = characters
+ *        (filenames separated by spaces).
+ *
+ * CAT:   MR0 = STORAGE_REQ_CAT, MR1 = filename length,
+ *        MR2..MR(1+namelen) = filename characters.
+ *        Reply: MR0 = content length, or (seL4_Word)-1 if the file
+ *        does not exist. MR1.. = content characters (if found).
+ *
+ * WRITE: MR0 = STORAGE_REQ_WRITE, MR1 = filename length,
+ *        MR2..MR(1+namelen) = filename characters,
+ *        MR(2+namelen) = content length,
+ *        MR(3+namelen).. = content characters.
+ *        Reply: MR0 = 0 on success, (seL4_Word)-1 on failure (name
+ *        too long, content too long, or no free file slots).
+ */
+#define STORAGE_REQ_LS    1
+#define STORAGE_REQ_CAT   2
+#define STORAGE_REQ_WRITE 3
+
+#define STORAGE_MAX_NAME_LEN    32
+#define STORAGE_MAX_CONTENT_LEN 80
+#define STORAGE_MAX_LS_LEN      100
+
+/* reply_buf must be at least STORAGE_MAX_LS_LEN + 1 bytes. */
+static inline void capguard_storage_ls(seL4_CPtr storage_ep, char *reply_buf)
+{
+    seL4_SetMR(0, STORAGE_REQ_LS);
+    seL4_MessageInfo_t tag = seL4_MessageInfo_new(0, 0, 0, 1);
+    seL4_Call(storage_ep, tag);
+
+    seL4_Word reply_len = seL4_GetMR(0);
+    if (reply_len > STORAGE_MAX_LS_LEN) {
+        reply_len = STORAGE_MAX_LS_LEN;
+    }
+    for (seL4_Word i = 0; i < reply_len; i++) {
+        reply_buf[i] = (char) seL4_GetMR(1 + i);
+    }
+    reply_buf[reply_len] = '\0';
+}
+
+/* Returns 1 if the file was found (reply_buf filled, null-terminated,
+ * at least STORAGE_MAX_CONTENT_LEN + 1 bytes required), 0 if not
+ * found (reply_buf is set to an empty string). */
+static inline int capguard_storage_cat(seL4_CPtr storage_ep, const char *name,
+                                        char *reply_buf)
+{
+    size_t name_len = 0;
+    while (name[name_len] && name_len < STORAGE_MAX_NAME_LEN) {
+        name_len++;
+    }
+
+    seL4_SetMR(0, STORAGE_REQ_CAT);
+    seL4_SetMR(1, (seL4_Word) name_len);
+    for (size_t i = 0; i < name_len; i++) {
+        seL4_SetMR(2 + i, (seL4_Word) name[i]);
+    }
+    seL4_MessageInfo_t tag = seL4_MessageInfo_new(0, 0, 0, 2 + name_len);
+    seL4_Call(storage_ep, tag);
+
+    seL4_Word reply_len = seL4_GetMR(0);
+    if (reply_len == (seL4_Word) -1) {
+        reply_buf[0] = '\0';
+        return 0;
+    }
+    if (reply_len > STORAGE_MAX_CONTENT_LEN) {
+        reply_len = STORAGE_MAX_CONTENT_LEN;
+    }
+    for (seL4_Word i = 0; i < reply_len; i++) {
+        reply_buf[i] = (char) seL4_GetMR(1 + i);
+    }
+    reply_buf[reply_len] = '\0';
+    return 1;
+}
+
+/* Returns 1 on success, 0 on failure (name/content too long, or
+ * storage full). */
+static inline int capguard_storage_write(seL4_CPtr storage_ep, const char *name,
+                                          const char *content)
+{
+    size_t name_len = 0;
+    while (name[name_len] && name_len < STORAGE_MAX_NAME_LEN) {
+        name_len++;
+    }
+    size_t content_len = 0;
+    while (content[content_len] && content_len < STORAGE_MAX_CONTENT_LEN) {
+        content_len++;
+    }
+
+    seL4_SetMR(0, STORAGE_REQ_WRITE);
+    seL4_SetMR(1, (seL4_Word) name_len);
+    for (size_t i = 0; i < name_len; i++) {
+        seL4_SetMR(2 + i, (seL4_Word) name[i]);
+    }
+    seL4_SetMR(2 + name_len, (seL4_Word) content_len);
+    for (size_t i = 0; i < content_len; i++) {
+        seL4_SetMR(3 + name_len + i, (seL4_Word) content[i]);
+    }
+    seL4_MessageInfo_t tag = seL4_MessageInfo_new(0, 0, 0, 3 + name_len + content_len);
+    seL4_Call(storage_ep, tag);
+
+    return (seL4_GetMR(0) == 0) ? 1 : 0;
 }
