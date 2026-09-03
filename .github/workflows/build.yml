@@ -13,7 +13,7 @@ jobs:
 
     steps:
       - name: Checkout CapGuardOS
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install system dependencies
         run: |
@@ -51,7 +51,7 @@ jobs:
       # The week-number key means the cache refreshes periodically
       # instead of going stale forever.
       - name: Cache seL4 workspace checkout
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/capguard-workspace
@@ -94,7 +94,7 @@ jobs:
 
       - name: Upload boot log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: boot-log
           path: /tmp/boot.log
