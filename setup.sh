@@ -20,10 +20,17 @@ fi
 cd "$WORKSPACE"
 
 echo "=== Copying CapGuardOS apps into the workspace ==="
-rm -rf projects/sel4test/apps/capguard-root
-rm -rf projects/sel4test/apps/capguard-worker
-cp -r "$SCRIPT_DIR/patches/apps/capguard-root" projects/sel4test/apps/
-cp -r "$SCRIPT_DIR/patches/apps/capguard-worker" projects/sel4test/apps/
+# Copy every component directory under patches/apps/ (including
+# capguard-* apps AND the shared common/ IPC library) - this way a
+# new component never needs a matching update here, unlike the old
+# version of this script which named capguard-root/capguard-worker
+# explicitly and silently went stale as console/shell/storage/common
+# were added (a bug only caught by CI running a clean checkout).
+for app_dir in "$SCRIPT_DIR"/patches/apps/*/; do
+    app_name="$(basename "$app_dir")"
+    rm -rf "projects/sel4test/apps/$app_name"
+    cp -r "$app_dir" "projects/sel4test/apps/$app_name"
+done
 
 echo "=== Patching top-level CMakeLists.txt ==="
 TOPLEVEL_CMAKE="projects/sel4test/CMakeLists.txt"
