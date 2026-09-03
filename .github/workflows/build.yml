@@ -65,7 +65,8 @@ jobs:
 
       - name: Boot smoke test
         run: |
-          timeout 20 ~/capguard-workspace/build-capguard/simulate \
+          cd ~/capguard-workspace/build-capguard
+          timeout 20 ./simulate \
             > /tmp/boot.log 2>&1 || true
           cat /tmp/boot.log
 
