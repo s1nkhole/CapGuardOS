@@ -204,3 +204,81 @@ pointed at "the child's thread is simply never running".
 - Prefer one commit per completed architectural step (Step A, Step B,
   fault handling, etc.) over many small incremental commits - makes
   `git log` read as a roadmap and makes any step revertable as a unit.
+
+
+## CI (GitHub Actions) - dependency hunting on a clean Ubuntu runner
+
+Getting the build to pass on `ubuntu-latest` (rather than the Arch
+laptop this project was developed on) took several iterations, each
+exposing a dependency that was silently present locally but missing
+on a clean runner:
+
+- **`efi-virtio.rom` / "failed to find romfile"**: seL4's
+  `config.cmake` invokes QEMU without any `-nic`/`-net` flag when
+  dumping the device tree, but QEMU still tries to attach a default
+  virtio-net-pci device requiring a network boot ROM. On Debian/
+  Ubuntu, this ROM is **not** in `qemu-system-data` (which only has
+  non-network firmware/keymaps) - it's in the separate `ipxe-qemu`
+  package. Installing the "obviously right" package name is not
+  enough; had to actually trace which package ships the specific
+  file.
+- **`dtc: command not found`**: after the DTB dumps successfully,
+  converting it to DTS needs `device-tree-compiler` (provides `dtc`),
+  not bundled with QEMU or the cross-compiler toolchain.
+- **`aarch64-linux-gnu-g++ ... not found in PATH`**: CMake's
+  `project()` call probes for a C++ compiler even in a pure-C
+  codebase - `g++-aarch64-linux-gnu` is required alongside
+  `gcc-aarch64-linux-gnu`, or configuration fails outright.
+- **`xmllint: command not found`**: seL4's syscall header generation
+  validates `syscall.xml` against its schema with `xmllint`, provided
+  by `libxml2-utils` on Debian/Ubuntu - a package with a name that
+  gives no hint it's needed for kernel header generation.
+- **`cpio: command not found`**: needed to pack component binaries
+  into the CPIO archive embedded in the root task
+  (`MakeCPIO`/`cpio.cmake`). Present by default on `ubuntu-latest`
+  GitHub Actions runners (which ship many more preinstalled utilities
+  than a minimal image) but NOT in a clean `ubuntu:24.04` Docker
+  image built from scratch - the same Ubuntu version, two different
+  levels of "clean", two different outcomes.
+- **`--no-install-recommends` is a double-edged sword**: it kept the
+  CI image smaller, but silently dropped optional-looking packages
+  (like the QEMU ROM data) that turned out to be load-bearing. Worth
+  remembering before reaching for it as a default hardening measure.
+- **The `simulate` script uses a path relative to its own directory**
+  (`images/capguard-root-image-...`) - it must be invoked via `cd
+  build-capguard && ./simulate`, never by absolute path from another
+  working directory (e.g. `/path/to/build-capguard/simulate`), or it
+  fails to find the kernel image even though the file exists.
+- **A real bug this caught**: `setup.sh` named `capguard-root` and
+  `capguard-worker` explicitly when copying components into the
+  workspace - a holdover from Milestone 2-3. It silently never
+  updated as `capguard-console`, `capguard-shell`, `capguard-storage`,
+  and `common/` were added over many following steps, because local
+  development always copied new components into the workspace by
+  hand. Only a clean-checkout CI run exposed that `setup.sh` itself
+  was stale. Fixed by iterating over every directory under
+  `patches/apps/*/` generically instead of naming each one.
+
+## Docker (local dev container mirroring CI)
+
+- A `Dockerfile` based on `ubuntu:24.04` (matching the CI runner's
+  Ubuntu version) reuses the exact same package list worked out above
+  - keeping the container and CI in lockstep avoids ever having "works
+  in one, not the other" divergence again.
+- **Docker named volumes are pre-created and always "exist"**: `docker
+  run -v capguard-workspace:/root/capguard-workspace` auto-creates the
+  mount point even when the volume is empty. `setup.sh`'s original
+  check (`[ ! -d "$WORKSPACE" ]`) therefore falsely detected "already
+  set up" on a completely fresh volume and silently skipped `repo
+  init`/`repo sync`, later failing confusingly when copying components
+  into a `projects/sel4test/apps/` that was never cloned. Fixed by
+  checking for `$WORKSPACE/.repo` specifically - a marker that only
+  exists after a real clone, not just an empty mount point.
+- **A one-off `repo init` TLS failure** (`GnuTLS recv error (-110)`)
+  left `.repo/` in a half-initialized state (missing
+  `.repo/manifest.xml`), which then made `repo sync` fail with a
+  confusing "unparseable HEAD" error on retry. The fix was not a
+  networking workaround - it was recognizing the half-initialized
+  state and doing `rm -rf .repo` before retrying `repo init` cleanly.
+  A transient network blip during clone can leave tooling in a state
+  that looks like a deeper, unrelated problem on the next attempt.
