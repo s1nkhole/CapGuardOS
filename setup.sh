@@ -7,7 +7,12 @@ WORKSPACE="$HOME/capguard-workspace"
 echo "=== CapGuardOS setup ==="
 echo "Workspace: $WORKSPACE"
 
-if [ ! -d "$WORKSPACE" ]; then
+# Check for .repo/ specifically, not just the workspace directory -
+# a Docker named volume mount point exists (and is auto-created by
+# `docker run -v`) even when completely empty, so testing for the
+# directory alone falsely looks like "already set up" on a fresh
+# volume and silently skips the clone.
+if [ ! -d "$WORKSPACE/.repo" ]; then
     echo "=== Cloning sel4test-manifest ==="
     mkdir -p "$WORKSPACE"
     cd "$WORKSPACE"

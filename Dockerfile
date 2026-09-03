@@ -21,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-pip python3-venv \
         gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu \
         qemu-system-arm qemu-system-data ipxe-qemu \
+        cpio \
         device-tree-compiler libxml2-utils \
         protobuf-compiler libprotobuf-dev \
         curl ca-certificates less vim \
