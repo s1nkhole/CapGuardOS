@@ -22,7 +22,7 @@ jobs:
             build-essential cmake ninja-build git \
             python3 python3-pip python3-venv \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            qemu-system-arm \
+            qemu-system-arm qemu-system-data \
             protobuf-compiler libprotobuf-dev \
             curl ca-certificates
 
