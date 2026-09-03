@@ -1,5 +1,7 @@
 # CapGuardOS
 
+[![Build and boot smoke test](https://github.com/s1nkhole/CapGuardOS/actions/workflows/build.yml/badge.svg)](https://github.com/s1nkhole/CapGuardOS/actions/workflows/build.yml)
+
 An operating system built on the seL4 formally verified microkernel,
 designed around strict capability-based isolation of components.
 

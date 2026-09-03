@@ -1,0 +1,98 @@
+name: Build and boot smoke test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout CapGuardOS
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git \
+            python3 python3-pip python3-venv \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            qemu-system-arm \
+            protobuf-compiler libprotobuf-dev \
+            curl ca-certificates
+
+      - name: Install the "repo" tool (Google)
+        run: |
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo \
+            -o /usr/local/bin/repo
+          sudo chmod +x /usr/local/bin/repo
+
+      - name: Install Python dependencies
+        run: |
+          pip install --user --break-system-packages \
+            west pyfdt jinja2 ply lxml protobuf grpcio-tools \
+            libarchive-c pyelftools jsonschema pyyaml
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Configure git identity for repo tool
+        run: |
+          git config --global user.email "ci@example.com"
+          git config --global user.name "CapGuardOS CI"
+
+      # The seL4 source checkout (~/capguard-workspace minus the build
+      # directory) rarely changes between runs - cache it so "repo
+      # sync" doesn't re-fetch the entire seL4 tree on every push.
+      # The week-number key means the cache refreshes periodically
+      # instead of going stale forever.
+      - name: Cache seL4 workspace checkout
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/capguard-workspace
+            !~/capguard-workspace/build-capguard
+          key: sel4-workspace-${{ hashFiles('setup.sh') }}-week-${{ github.run_id }}
+          restore-keys: |
+            sel4-workspace-${{ hashFiles('setup.sh') }}-
+
+      - name: Run setup.sh (clone/patch/build)
+        run: ./setup.sh
+
+      - name: Boot smoke test
+        run: |
+          timeout 20 ~/capguard-workspace/build-capguard/simulate \
+            > /tmp/boot.log 2>&1 || true
+          cat /tmp/boot.log
+
+          echo "--- Checking for expected boot markers ---"
+          fail=0
+          for marker in \
+            "root: allocator/vka/vspace ready" \
+            "root: supervisor fault endpoint ready, badged caps minted" \
+            "capguard-console: driving PL011 UART directly, ready" \
+            "root: capguard-storage spawned" \
+            "root: capguard-shell spawned - entering fault supervisor loop" \
+            "CapGuardOS shell - type 'help' for commands"
+          do
+            if ! grep -qF "$marker" /tmp/boot.log; then
+              echo "MISSING: $marker"
+              fail=1
+            fi
+          done
+
+          if [ "$fail" -ne 0 ]; then
+            echo "Boot smoke test FAILED - one or more expected markers missing."
+            exit 1
+          fi
+          echo "Boot smoke test passed."
+
+      - name: Upload boot log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-log
+          path: /tmp/boot.log
