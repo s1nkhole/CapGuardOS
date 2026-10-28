@@ -57,12 +57,15 @@ int main(int argc, char *argv[])
 
     while (1) {
         seL4_Word req_type = seL4_GetMR(0);
+        seL4_Word req_len = seL4_MessageInfo_get_length(request_tag);
 
-        if (req_type == CONSOLE_REQ_PUTCHAR) {
+        if (sender_badge != CAPGUARD_BADGE_SHELL) {
+            seL4_SetMR(0, (seL4_Word) -1); /* unknown client: refuse */
+        } else if (req_type == CONSOLE_REQ_PUTCHAR && req_len >= 2) {
             char c = (char) seL4_GetMR(1);
             uart_putchar(uart, c);
             seL4_SetMR(0, 0);
-        } else if (req_type == CONSOLE_REQ_GETCHAR) {
+        } else if (req_type == CONSOLE_REQ_GETCHAR && req_len >= 1) {
             int c;
             do {
                 c = uart_try_getchar(uart);

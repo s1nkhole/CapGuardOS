@@ -142,3 +142,31 @@ relationship clear instead of relying on undocumented defaults.
 - Encryption, duress password - deferred to year 2+, tied to the
   storage component once it exists
 - Multiple users/profiles - not considered yet
+
+## Capability rights and client authentication
+
+Endpoint capabilities are handed out with attenuated rights, not as
+copies of root's master capability:
+
+- clients (shell -> console / worker / storage): Write + GrantReply
+  only. This is what seL4_Call needs; the client cannot Recv on the
+  endpoint, so it cannot impersonate or eavesdrop on the server.
+- servers: Read only (Recv / ReplyRecv).
+- fault endpoints: every child holds a badged Write + GrantReply copy,
+  so a component can raise a fault but cannot receive its siblings'.
+
+Root mints each client's endpoint with a badge (CAPGUARD_BADGE_SHELL).
+Servers check the badge of every request and the length of every
+incoming message, and refuse anything else.
+
+## Known limitations (read before trusting the isolation claims)
+
+- seL4_DebugPutString is a kernel debug syscall available to every
+  thread in a debug build, so in this configuration any component can
+  write to the serial line without the console. A release build must
+  drop it and log through capguard-console instead.
+- Root keeps the UART frame capability it mapped into the console, and
+  root is part of the trusted computing base alongside the kernel.
+- The seL4 proofs cover specific kernel configurations; this userland
+  (root and all components) is not verified, and the qemu-arm-virt
+  debug build is a development configuration.
