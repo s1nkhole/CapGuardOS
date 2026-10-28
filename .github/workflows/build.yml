@@ -48,15 +48,14 @@ jobs:
       # The seL4 source checkout (~/capguard-workspace minus the build
       # directory) rarely changes between runs - cache it so "repo
       # sync" doesn't re-fetch the entire seL4 tree on every push.
-      # The week-number key means the cache refreshes periodically
-      # instead of going stale forever.
+      # Bump the -v1 suffix in the key below to force a fresh checkout.
       - name: Cache seL4 workspace checkout
         uses: actions/cache@v5
         with:
           path: |
             ~/capguard-workspace
             !~/capguard-workspace/build-capguard
-          key: sel4-workspace-${{ hashFiles('setup.sh') }}-week-${{ github.run_id }}
+          key: sel4-workspace-${{ hashFiles('setup.sh') }}-v1
           restore-keys: |
             sel4-workspace-${{ hashFiles('setup.sh') }}-
 

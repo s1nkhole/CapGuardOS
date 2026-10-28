@@ -45,9 +45,9 @@ capguard-console  capguard-worker (echo)      capguard-shell
 - **capguard-shell**: application logic only - command parsing, line
   editing (cursor movement, backspace, insert), command history.
   Has NO serial capability and NO allocator/vka/vspace of its own.
-  Owns exactly two capabilities, both endpoints granted by root at
+  Owns exactly three capabilities, all endpoints granted by root at
   spawn time: one to capguard-console (all I/O), one to
-  capguard-worker (the echo utility). Cannot touch hardware even if
+  capguard-worker (the echo utility), one to capguard-storage. Cannot touch hardware even if
   fully compromised.
 
 ## Capability model per component (current)
