@@ -14,6 +14,12 @@
  * live in exactly one place and can never silently drift between
  * client and server. */
 
+/* --- Client badges ---
+ * Root mints every client's endpoint capability with a badge, and each
+ * server checks the badge of every request, so a server knows WHICH
+ * component is calling and can refuse anyone else. */
+#define CAPGUARD_BADGE_SHELL 1
+
 /* --- Console protocol (v1) ---
  * MR0 = request type (CONSOLE_REQ_PUTCHAR or CONSOLE_REQ_GETCHAR)
  * MR1 = character to write (PUTCHAR only)

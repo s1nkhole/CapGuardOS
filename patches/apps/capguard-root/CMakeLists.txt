@@ -35,6 +35,7 @@ target_link_libraries(
         sel4utils
         sel4platsupport
 )
+target_include_directories(capguard-root PRIVATE ../common/include)
 target_compile_options(capguard-root PRIVATE -Werror -g)
 
 include(rootserver)

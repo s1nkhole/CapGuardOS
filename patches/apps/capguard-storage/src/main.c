@@ -94,11 +94,12 @@ static void handle_ls(void)
     }
 }
 
-static void handle_cat(void)
+static void handle_cat(seL4_Word req_len)
 {
     seL4_Word name_len = seL4_GetMR(1);
-    if (name_len > STORAGE_MAX_NAME_LEN) {
-        name_len = STORAGE_MAX_NAME_LEN;
+    if (req_len < 2 || name_len > STORAGE_MAX_NAME_LEN || req_len < 2 + name_len) {
+        seL4_SetMR(0, (seL4_Word) -1);
+        return;
     }
 
     char name[STORAGE_MAX_NAME_LEN + 1];
@@ -119,7 +120,7 @@ static void handle_cat(void)
     }
 }
 
-static void handle_write(void)
+static void handle_write(seL4_Word req_len)
 {
     seL4_Word name_len = seL4_GetMR(1);
     if (name_len == 0 || name_len > STORAGE_MAX_NAME_LEN) {
@@ -134,7 +135,8 @@ static void handle_write(void)
     name[name_len] = '\0';
 
     seL4_Word content_len = seL4_GetMR(2 + name_len);
-    if (content_len > STORAGE_MAX_CONTENT_LEN) {
+    if (req_len < 3 + name_len || content_len > STORAGE_MAX_CONTENT_LEN ||
+        req_len < 3 + name_len + content_len) {
         seL4_SetMR(0, (seL4_Word) -1);
         return;
     }
@@ -160,10 +162,11 @@ static void handle_write(void)
     seL4_SetMR(0, 0);
 }
 
-static void handle_rm(void)
+static void handle_rm(seL4_Word req_len)
 {
     seL4_Word name_len = seL4_GetMR(1);
-    if (name_len == 0 || name_len > STORAGE_MAX_NAME_LEN) {
+    if (req_len < 2 || name_len == 0 || name_len > STORAGE_MAX_NAME_LEN ||
+        req_len < 2 + name_len) {
         seL4_SetMR(0, (seL4_Word) -1);
         return;
     }
@@ -197,19 +200,22 @@ int main(int argc, char *argv[])
 
     while (1) {
         seL4_Word req_type = seL4_GetMR(0);
+        seL4_Word req_len = seL4_MessageInfo_get_length(request_tag);
         seL4_Word reply_len = 1;
 
-        if (req_type == STORAGE_REQ_LS) {
+        if (sender_badge != CAPGUARD_BADGE_SHELL || req_len < 1) {
+            seL4_SetMR(0, (seL4_Word) -1); /* unknown client or empty request */
+        } else if (req_type == STORAGE_REQ_LS) {
             handle_ls();
             reply_len = 1 + seL4_GetMR(0);
         } else if (req_type == STORAGE_REQ_CAT) {
-            handle_cat();
+            handle_cat(req_len);
             reply_len = (seL4_GetMR(0) == (seL4_Word) -1) ? 1 : 1 + seL4_GetMR(0);
         } else if (req_type == STORAGE_REQ_WRITE) {
-            handle_write();
+            handle_write(req_len);
             reply_len = 1;
         } else if (req_type == STORAGE_REQ_RM) {
-            handle_rm();
+            handle_rm(req_len);
             reply_len = 1;
         } else {
             seL4_SetMR(0, (seL4_Word) -1);

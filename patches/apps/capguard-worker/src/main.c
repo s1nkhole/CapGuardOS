@@ -26,10 +26,18 @@ int main(int argc, char *argv[])
     seL4_MessageInfo_t request_tag = seL4_Recv(endpoint, &sender_badge);
 
     while (1) {
-        seL4_Word char_count = seL4_GetMR(0);
-        if (char_count > ECHO_MAX_LEN) {
-            char_count = ECHO_MAX_LEN;
+        seL4_Word req_len = seL4_MessageInfo_get_length(request_tag);
+        seL4_Word char_count = 0;
+        if (sender_badge == CAPGUARD_BADGE_SHELL && req_len >= 1) {
+            char_count = seL4_GetMR(0);
+            if (char_count > ECHO_MAX_LEN) {
+                char_count = ECHO_MAX_LEN;
+            }
+            if (char_count > req_len - 1) {
+                char_count = req_len - 1;
+            }
         }
+        seL4_SetMR(0, char_count);
 
         /* Echo logic: currently a straight passthrough. Registers
          * MR1..MR(char_count) already hold the characters sent by

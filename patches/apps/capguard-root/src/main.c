@@ -22,15 +22,17 @@
 
 #include <utils/util.h>
 
+#include <capguard_ipc.h>
+
 /* capguard-root: PURE DISPATCHER + FAULT SUPERVISOR. Bootstraps the
- * allocator/vka/vspace, creates every other component, grants each
- * one the minimal set of capabilities it needs, then stays alive
- * ONLY to watch for crashes: it holds a badged fault endpoint for
- * every child, so if any isolated component hits an unhandled fault,
- * root is notified by the kernel itself and can report which
- * component died and why - without that crash bringing down the rest
- * of the system. Root performs no other application logic and has no
- * serial capability. */
+ * allocator/vka/vspace, creates every other component through
+ * spawn_component(), grants each one the minimal set of capabilities
+ * it needs (with attenuated rights), then stays alive ONLY to watch
+ * for crashes: it holds a badged fault endpoint for every child, so if
+ * any isolated component hits an unhandled fault, root is notified by
+ * the kernel itself and can report which component died and why -
+ * without that crash bringing down the rest of the system. Root
+ * performs no other application logic. */
 
 #define ALLOCATOR_STATIC_POOL_SIZE ((1 << seL4_PageBits) * 20)
 static char allocator_mem_pool[ALLOCATOR_STATIC_POOL_SIZE];
@@ -57,6 +59,14 @@ static capguard_env_t env;
 #define FAULT_BADGE_WORKER  2
 #define FAULT_BADGE_SHELL   3
 #define FAULT_BADGE_STORAGE 4
+
+/* Rights handed out to components.
+ * seL4_CapRights_new(grant_reply, grant, read, write)
+ *  - CLIENT: Write + GrantReply. Enough for seL4_Call, but the holder
+ *    can not Recv on the endpoint (no impersonating the server).
+ *  - SERVER: Read only. Enough for seL4_Recv / seL4_ReplyRecv. */
+#define RIGHTS_CLIENT seL4_CapRights_new(1, 0, 0, 1)
+#define RIGHTS_SERVER seL4_CapRights_new(0, 0, 1, 0)
 
 static char *fault_badge_name(seL4_Word badge)
 {
@@ -88,6 +98,24 @@ static void capguard_exit(int code)
     seL4_TCB_Suspend(seL4_CapInitThreadTCB);
 }
 
+static void root_die(const char *msg) __attribute__((noreturn));
+static void root_die(const char *msg)
+{
+    seL4_DebugPutString((char *) msg);
+    while (1);
+}
+
+static void root_fail(const char *what, const char *name) __attribute__((noreturn));
+static void root_fail(const char *what, const char *name)
+{
+    seL4_DebugPutString("root: ");
+    seL4_DebugPutString((char *) what);
+    seL4_DebugPutString(" ");
+    seL4_DebugPutString((char *) name);
+    seL4_DebugPutString("\n");
+    while (1);
+}
+
 static void init_env(capguard_env_t *env, seL4_BootInfo *info)
 {
     allocman_t *allocman;
@@ -100,8 +128,7 @@ static void init_env(capguard_env_t *env, seL4_BootInfo *info)
                                              ALLOCATOR_STATIC_POOL_SIZE,
                                              allocator_mem_pool);
     if (allocman == NULL) {
-        seL4_DebugPutString("root: FAILED to create allocman\n");
-        while (1);
+        root_die("root: FAILED to create allocman\n");
     }
 
     allocman_make_vka(&env->vka, allocman);
@@ -110,8 +137,7 @@ static void init_env(capguard_env_t *env, seL4_BootInfo *info)
         &env->vspace, &vspace_data, simple_get_pd(&env->simple),
         &env->vka, info);
     if (error) {
-        seL4_DebugPutString("root: FAILED to bootstrap vspace\n");
-        while (1);
+        root_die("root: FAILED to bootstrap vspace\n");
     }
 
     void *vaddr;
@@ -119,13 +145,111 @@ static void init_env(capguard_env_t *env, seL4_BootInfo *info)
                                                 ALLOCATOR_VIRTUAL_POOL_SIZE,
                                                 seL4_AllRights, 1, &vaddr);
     if (virtual_reservation.res == 0) {
-        seL4_DebugPutString("root: FAILED to reserve virtual memory for allocator\n");
-        while (1);
+        root_die("root: FAILED to reserve virtual memory for allocator\n");
     }
 
     bootstrap_configure_virtual_pool(allocman, vaddr,
                                       ALLOCATOR_VIRTUAL_POOL_SIZE,
                                       simple_get_pd(&env->simple));
+}
+
+static void alloc_endpoint(vka_object_t *ep, const char *what)
+{
+    if (vka_alloc_endpoint(&env.vka, ep)) {
+        root_fail("FAILED to allocate endpoint for", what);
+    }
+}
+
+/* Mints a restricted, badged copy of the supervisor fault endpoint in
+ * root's own cspace. Children get Write + GrantReply only: enough for
+ * the kernel to deliver their faults, not enough to Recv anyone's. */
+static vka_object_t mint_fault_ep(vka_object_t *ep, seL4_Word badge)
+{
+    cspacepath_t path;
+    if (vka_mint_object(&env.vka, ep, &path, RIGHTS_CLIENT, badge)) {
+        root_die("root: FAILED to mint fault cap\n");
+    }
+    vka_object_t result = { .cptr = path.capPtr };
+    return result;
+}
+
+/* One endpoint capability to hand to a component. Root mints a copy of
+ * its master endpoint with exactly these rights and this badge, then
+ * copies that attenuated capability into the child's cspace (a copy
+ * can never have more rights than its source). */
+typedef struct {
+    vka_object_t    *ep;
+    seL4_CapRights_t rights;
+    seL4_Word        badge;
+} cap_grant_t;
+
+#define N_GRANTS(a) ((int) (sizeof(a) / sizeof((a)[0])))
+
+#define MAX_COMPONENTS 8
+#define MAX_SPAWN_ARGS 8
+
+/* Kept for the lifetime of root (not on a function's stack) so that a
+ * later restart-on-crash feature can still reach each process. */
+static sel4utils_process_t processes[MAX_COMPONENTS];
+static int n_processes;
+
+/* Creates one isolated component. argv passed to the child is:
+ *   name, <slot of grants[0]>, <slot of grants[1]>, ...,
+ *   [hex vaddr of device_frame, if any] */
+static void spawn_component(char *name, seL4_Word prio, vka_object_t fault_ep,
+                            const cap_grant_t *grants, int n_grants,
+                            vka_object_t *device_frame)
+{
+    if (n_processes >= MAX_COMPONENTS || n_grants + 2 > MAX_SPAWN_ARGS) {
+        root_die("root: spawn_component: too many components or arguments\n");
+    }
+    sel4utils_process_t *process = &processes[n_processes++];
+
+    sel4utils_process_config_t config =
+        process_config_default_simple(&env.simple, name, prio);
+    config = process_config_fault_endpoint(config, fault_ep);
+
+    if (sel4utils_configure_process_custom(process, &env.vka, &env.vspace, config)) {
+        root_fail("FAILED to configure", name);
+    }
+
+    char vaddr_str[32] = "";
+    if (device_frame != NULL) {
+        void *vaddr = vspace_map_pages(&process->vspace, &device_frame->cptr,
+                                        NULL, seL4_AllRights, 1, seL4_PageBits, 0);
+        if (vaddr == NULL) {
+            root_fail("FAILED to map device frame into", name);
+        }
+        snprintf(vaddr_str, sizeof(vaddr_str), "%lx", (unsigned long) vaddr);
+    }
+
+    char arg_bufs[MAX_SPAWN_ARGS][32];
+    char *argv[MAX_SPAWN_ARGS];
+    int argc = 0;
+    argv[argc++] = name;
+
+    for (int i = 0; i < n_grants; i++) {
+        cspacepath_t path;
+        if (vka_mint_object(&env.vka, grants[i].ep, &path,
+                             grants[i].rights, grants[i].badge)) {
+            root_fail("FAILED to mint endpoint cap for", name);
+        }
+        seL4_CPtr slot = sel4utils_copy_cap_to_process(process, &env.vka, path.capPtr);
+        if (slot == seL4_CapNull) {
+            root_fail("FAILED to copy endpoint cap into", name);
+        }
+        snprintf(arg_bufs[argc], sizeof(arg_bufs[argc]), "%lu", (unsigned long) slot);
+        argv[argc] = arg_bufs[argc];
+        argc++;
+    }
+
+    if (device_frame != NULL) {
+        argv[argc++] = vaddr_str;
+    }
+
+    if (sel4utils_spawn_process_v(process, &env.vka, &env.vspace, argc, argv, 1)) {
+        root_fail("FAILED to spawn", name);
+    }
 }
 
 int main(void)
@@ -137,196 +261,63 @@ int main(void)
     init_env(&env, info);
     seL4_DebugPutString("root: allocator/vka/vspace ready\n");
 
-    /* --- Shared supervisor fault endpoint + one badged capability
-     * per child (badges minted in root's own cspace). --- */
+    /* --- Shared supervisor fault endpoint + one restricted, badged
+     * capability per child. --- */
     vka_object_t fault_ep_object;
-    int error = vka_alloc_endpoint(&env.vka, &fault_ep_object);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to allocate supervisor fault endpoint\n");
-        while (1);
+    if (vka_alloc_endpoint(&env.vka, &fault_ep_object)) {
+        root_die("root: FAILED to allocate supervisor fault endpoint\n");
     }
 
-    cspacepath_t console_fault_path, worker_fault_path, shell_fault_path, storage_fault_path;
-    error = vka_mint_object(&env.vka, &fault_ep_object, &console_fault_path,
-                             seL4_AllRights, FAULT_BADGE_CONSOLE);
-    ZF_LOGF_IF(error, "Failed to mint console fault cap");
-    error = vka_mint_object(&env.vka, &fault_ep_object, &worker_fault_path,
-                             seL4_AllRights, FAULT_BADGE_WORKER);
-    ZF_LOGF_IF(error, "Failed to mint worker fault cap");
-    error = vka_mint_object(&env.vka, &fault_ep_object, &shell_fault_path,
-                             seL4_AllRights, FAULT_BADGE_SHELL);
-    ZF_LOGF_IF(error, "Failed to mint shell fault cap");
-    error = vka_mint_object(&env.vka, &fault_ep_object, &storage_fault_path,
-                             seL4_AllRights, FAULT_BADGE_STORAGE);
-    ZF_LOGF_IF(error, "Failed to mint storage fault cap");
-
-    vka_object_t console_fault_ep = { .cptr = console_fault_path.capPtr };
-    vka_object_t worker_fault_ep  = { .cptr = worker_fault_path.capPtr };
-    vka_object_t shell_fault_ep   = { .cptr = shell_fault_path.capPtr };
-    vka_object_t storage_fault_ep = { .cptr = storage_fault_path.capPtr };
+    vka_object_t console_fault_ep = mint_fault_ep(&fault_ep_object, FAULT_BADGE_CONSOLE);
+    vka_object_t worker_fault_ep  = mint_fault_ep(&fault_ep_object, FAULT_BADGE_WORKER);
+    vka_object_t shell_fault_ep   = mint_fault_ep(&fault_ep_object, FAULT_BADGE_SHELL);
+    vka_object_t storage_fault_ep = mint_fault_ep(&fault_ep_object, FAULT_BADGE_STORAGE);
 
     seL4_DebugPutString("root: supervisor fault endpoint ready, badged caps minted\n");
 
-    /* --- Spawn capguard-console --- */
+    /* --- Service endpoints (root holds the master capabilities) --- */
+    vka_object_t console_ep, echo_ep, storage_ep;
+    alloc_endpoint(&console_ep, "console");
+    alloc_endpoint(&echo_ep, "worker");
+    alloc_endpoint(&storage_ep, "storage");
+
+    /* --- capguard-console: the ONLY component with the UART frame --- */
     vka_object_t uart_frame;
-    error = vka_alloc_frame_at(&env.vka, seL4_PageBits, UART_PADDR, &uart_frame);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to get UART frame cap\n");
-        while (1);
+    if (vka_alloc_frame_at(&env.vka, seL4_PageBits, UART_PADDR, &uart_frame)) {
+        root_die("root: FAILED to get UART frame cap\n");
     }
-
-    sel4utils_process_config_t console_config = process_config_default_simple(
-        &env.simple, "capguard-console", seL4_MaxPrio);
-    console_config = process_config_fault_endpoint(console_config, console_fault_ep);
-
-    sel4utils_process_t console_process;
-    error = sel4utils_configure_process_custom(&console_process, &env.vka,
-                                                &env.vspace, console_config);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to configure capguard-console\n");
-        while (1);
-    }
-
-    void *uart_vaddr = vspace_map_pages(&console_process.vspace, &uart_frame.cptr,
-                                         NULL, seL4_AllRights, 1, seL4_PageBits, 0);
-    if (uart_vaddr == NULL) {
-        seL4_DebugPutString("root: FAILED to map UART frame into console vspace\n");
-        while (1);
-    }
-
-    vka_object_t console_ep_object;
-    error = vka_alloc_endpoint(&env.vka, &console_ep_object);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to allocate console endpoint\n");
-        while (1);
-    }
-
-    seL4_CPtr console_child_ep_slot = sel4utils_copy_cap_to_process(
-        &console_process, &env.vka, console_ep_object.cptr);
-
-    char console_ep_str[32];
-    char console_vaddr_str[32];
-    snprintf(console_ep_str, sizeof(console_ep_str), "%lu", (unsigned long) console_child_ep_slot);
-    snprintf(console_vaddr_str, sizeof(console_vaddr_str), "%lx", (unsigned long) uart_vaddr);
-    char *console_argv[] = { "capguard-console", console_ep_str, console_vaddr_str };
-
-    error = sel4utils_spawn_process_v(&console_process, &env.vka, &env.vspace,
-                                       3, console_argv, 1);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to spawn capguard-console\n");
-        while (1);
-    }
+    const cap_grant_t console_grants[] = {
+        { &console_ep, RIGHTS_SERVER, 0 },
+    };
+    spawn_component("capguard-console", seL4_MaxPrio, console_fault_ep,
+                    console_grants, N_GRANTS(console_grants), &uart_frame);
     seL4_DebugPutString("root: capguard-console spawned\n");
 
-    /* --- Spawn capguard-worker (echo utility) --- */
-    vka_object_t echo_ep_object;
-    error = vka_alloc_endpoint(&env.vka, &echo_ep_object);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to allocate echo endpoint\n");
-        while (1);
-    }
-
-    sel4utils_process_config_t worker_config = process_config_default_simple(
-        &env.simple, "capguard-worker", seL4_MaxPrio - 1);
-    worker_config = process_config_fault_endpoint(worker_config, worker_fault_ep);
-
-    sel4utils_process_t worker_process;
-    error = sel4utils_configure_process_custom(&worker_process, &env.vka,
-                                                &env.vspace, worker_config);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to configure capguard-worker\n");
-        while (1);
-    }
-
-    seL4_CPtr worker_child_ep_slot = sel4utils_copy_cap_to_process(
-        &worker_process, &env.vka, echo_ep_object.cptr);
-
-    char worker_ep_str[32];
-    snprintf(worker_ep_str, sizeof(worker_ep_str), "%lu", (unsigned long) worker_child_ep_slot);
-    char *worker_argv[] = { "capguard-worker", worker_ep_str };
-
-    error = sel4utils_spawn_process_v(&worker_process, &env.vka, &env.vspace,
-                                       2, worker_argv, 1);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to spawn capguard-worker\n");
-        while (1);
-    }
+    /* --- capguard-worker (echo utility) --- */
+    const cap_grant_t worker_grants[] = {
+        { &echo_ep, RIGHTS_SERVER, 0 },
+    };
+    spawn_component("capguard-worker", seL4_MaxPrio - 1, worker_fault_ep,
+                    worker_grants, N_GRANTS(worker_grants), NULL);
     seL4_DebugPutString("root: capguard-worker spawned\n");
 
-    /* --- Spawn capguard-storage (in-memory filesystem) --- */
-    vka_object_t storage_ep_object;
-    error = vka_alloc_endpoint(&env.vka, &storage_ep_object);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to allocate storage endpoint\n");
-        while (1);
-    }
-
-    sel4utils_process_config_t storage_config = process_config_default_simple(
-        &env.simple, "capguard-storage", seL4_MaxPrio - 1);
-    storage_config = process_config_fault_endpoint(storage_config, storage_fault_ep);
-
-    sel4utils_process_t storage_process;
-    error = sel4utils_configure_process_custom(&storage_process, &env.vka,
-                                                &env.vspace, storage_config);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to configure capguard-storage\n");
-        while (1);
-    }
-
-    seL4_CPtr storage_child_ep_slot = sel4utils_copy_cap_to_process(
-        &storage_process, &env.vka, storage_ep_object.cptr);
-
-    char storage_ep_str[32];
-    snprintf(storage_ep_str, sizeof(storage_ep_str), "%lu", (unsigned long) storage_child_ep_slot);
-    char *storage_argv[] = { "capguard-storage", storage_ep_str };
-
-    error = sel4utils_spawn_process_v(&storage_process, &env.vka, &env.vspace,
-                                       2, storage_argv, 1);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to spawn capguard-storage\n");
-        while (1);
-    }
+    /* --- capguard-storage (in-memory filesystem) --- */
+    const cap_grant_t storage_grants[] = {
+        { &storage_ep, RIGHTS_SERVER, 0 },
+    };
+    spawn_component("capguard-storage", seL4_MaxPrio - 1, storage_fault_ep,
+                    storage_grants, N_GRANTS(storage_grants), NULL);
     seL4_DebugPutString("root: capguard-storage spawned\n");
 
-    /* --- Spawn capguard-shell: endpoints to console + worker +
-     * storage, fault handler set to the badged shell fault cap --- */
-    sel4utils_process_config_t shell_config = process_config_default_simple(
-        &env.simple, "capguard-shell", seL4_MaxPrio - 1);
-    shell_config = process_config_fault_endpoint(shell_config, shell_fault_ep);
-
-    sel4utils_process_t shell_process;
-    error = sel4utils_configure_process_custom(&shell_process, &env.vka,
-                                                &env.vspace, shell_config);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to configure capguard-shell\n");
-        while (1);
-    }
-
-    seL4_CPtr shell_console_ep_slot = sel4utils_copy_cap_to_process(
-        &shell_process, &env.vka, console_ep_object.cptr);
-    seL4_CPtr shell_echo_ep_slot = sel4utils_copy_cap_to_process(
-        &shell_process, &env.vka, echo_ep_object.cptr);
-    seL4_CPtr shell_storage_ep_slot = sel4utils_copy_cap_to_process(
-        &shell_process, &env.vka, storage_ep_object.cptr);
-
-    char shell_console_ep_str[32];
-    char shell_echo_ep_str[32];
-    char shell_storage_ep_str[32];
-    snprintf(shell_console_ep_str, sizeof(shell_console_ep_str), "%lu",
-             (unsigned long) shell_console_ep_slot);
-    snprintf(shell_echo_ep_str, sizeof(shell_echo_ep_str), "%lu",
-             (unsigned long) shell_echo_ep_slot);
-    snprintf(shell_storage_ep_str, sizeof(shell_storage_ep_str), "%lu",
-             (unsigned long) shell_storage_ep_slot);
-    char *shell_argv[] = { "capguard-shell", shell_console_ep_str,
-                            shell_echo_ep_str, shell_storage_ep_str };
-
-    error = sel4utils_spawn_process_v(&shell_process, &env.vka, &env.vspace,
-                                       4, shell_argv, 1);
-    if (error) {
-        seL4_DebugPutString("root: FAILED to spawn capguard-shell\n");
-        while (1);
-    }
+    /* --- capguard-shell: client of console + worker + storage. The
+     * order here is the argv order the shell expects. --- */
+    const cap_grant_t shell_grants[] = {
+        { &console_ep, RIGHTS_CLIENT, CAPGUARD_BADGE_SHELL },
+        { &echo_ep,    RIGHTS_CLIENT, CAPGUARD_BADGE_SHELL },
+        { &storage_ep, RIGHTS_CLIENT, CAPGUARD_BADGE_SHELL },
+    };
+    spawn_component("capguard-shell", seL4_MaxPrio - 1, shell_fault_ep,
+                    shell_grants, N_GRANTS(shell_grants), NULL);
     seL4_DebugPutString("root: capguard-shell spawned - entering fault supervisor loop\n");
 
     /* --- Fault supervisor loop. --- */
@@ -340,6 +331,22 @@ int main(void)
         seL4_DebugPutString(" - ");
         seL4_DebugPutString(fault_label_name(label));
         seL4_DebugPutString("\n");
+
+        /* Fault details live in the message registers (kernel fault ABI). */
+        char detail[128];
+        if (label == seL4_Fault_VMFault) {
+            snprintf(detail, sizeof(detail),
+                     "root: [FAULT SUPERVISOR]   ip=0x%lx addr=0x%lx\n",
+                     (unsigned long) seL4_GetMR(0), (unsigned long) seL4_GetMR(1));
+            seL4_DebugPutString(detail);
+        } else if (label == seL4_Fault_CapFault) {
+            snprintf(detail, sizeof(detail),
+                     "root: [FAULT SUPERVISOR]   ip=0x%lx cptr=0x%lx recv_phase=%lu\n",
+                     (unsigned long) seL4_GetMR(0), (unsigned long) seL4_GetMR(1),
+                     (unsigned long) seL4_GetMR(2));
+            seL4_DebugPutString(detail);
+        }
+
         seL4_DebugPutString("root: [FAULT SUPERVISOR] rest of the system remains isolated and running.\n");
     }
 

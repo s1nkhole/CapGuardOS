@@ -175,13 +175,19 @@ int main(int argc, char *argv[])
                     const char *name = rest;
                     const char *content = space + 1;
                     if (capguard_storage_write(storage_ep, name, content)) {
-                        capguard_printf(console_ep, "wrote %zu bytes to %s\n",
-                                        strlen(content), name);
+                        capguard_printf(console_ep, "wrote %zu byte%s to %s\n",
+                                        strlen(content), strlen(content) == 1 ? "" : "s", name);
                     } else {
                         capguard_print(console_ep, "write: failed "
                                         "(name/content too long, or storage full)\n");
                     }
                 }
+            } else if (strcmp(line_buf, "cat") == 0) {
+                capguard_print(console_ep, "usage: cat <file>\n");
+            } else if (strcmp(line_buf, "rm") == 0) {
+                capguard_print(console_ep, "usage: rm <file>\n");
+            } else if (strcmp(line_buf, "write") == 0) {
+                capguard_print(console_ep, "usage: write <file> <text>\n");
             } else {
                 capguard_printf(console_ep, "Unknown command: %s (type 'help')\n", line_buf);
             }
@@ -210,6 +216,8 @@ int main(int argc, char *argv[])
                 line_buf[line_len] = '\0';
                 redraw_line();
             }
+        } else if (c < 0x20) {
+            /* ignore remaining control characters (Tab, Ctrl-x, stray NUL) */
         } else if (line_len < SHELL_LINE_MAX - 1) {
             memmove(&line_buf[cursor_pos + 1], &line_buf[cursor_pos], line_len - cursor_pos);
             line_buf[cursor_pos] = (char) c;
