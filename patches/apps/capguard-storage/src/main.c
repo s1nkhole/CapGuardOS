@@ -54,10 +54,27 @@ static void handle_ls(void)
     char listing[STORAGE_MAX_LS_LEN + 1];
     size_t pos = 0;
 
+    /* Sort by name (insertion sort over slot indices) so that ls output
+     * is stable and independent of which slot a file happens to occupy. */
+    int order[STORAGE_MAX_FILES];
+    int n = 0;
     for (int i = 0; i < STORAGE_MAX_FILES; i++) {
-        if (!files[i].in_use) {
-            continue;
+        if (files[i].in_use) {
+            order[n++] = i;
         }
+    }
+    for (int a = 1; a < n; a++) {
+        int key = order[a];
+        int b = a - 1;
+        while (b >= 0 && strcmp(files[order[b]].name, files[key].name) > 0) {
+            order[b + 1] = order[b];
+            b--;
+        }
+        order[b + 1] = key;
+    }
+
+    for (int k = 0; k < n; k++) {
+        int i = order[k];
         size_t name_len = strlen(files[i].name);
         /* +1 for a separating space, except before the first entry */
         size_t needed = name_len + (pos > 0 ? 1 : 0);
@@ -105,7 +122,7 @@ static void handle_cat(void)
 static void handle_write(void)
 {
     seL4_Word name_len = seL4_GetMR(1);
-    if (name_len > STORAGE_MAX_NAME_LEN) {
+    if (name_len == 0 || name_len > STORAGE_MAX_NAME_LEN) {
         seL4_SetMR(0, (seL4_Word) -1);
         return;
     }
@@ -143,6 +160,29 @@ static void handle_write(void)
     seL4_SetMR(0, 0);
 }
 
+static void handle_rm(void)
+{
+    seL4_Word name_len = seL4_GetMR(1);
+    if (name_len == 0 || name_len > STORAGE_MAX_NAME_LEN) {
+        seL4_SetMR(0, (seL4_Word) -1);
+        return;
+    }
+
+    char name[STORAGE_MAX_NAME_LEN + 1];
+    for (seL4_Word i = 0; i < name_len; i++) {
+        name[i] = (char) seL4_GetMR(2 + i);
+    }
+    name[name_len] = '\0';
+
+    stored_file_t *f = find_file(name, name_len);
+    if (f == NULL) {
+        seL4_SetMR(0, (seL4_Word) -1);
+        return;
+    }
+    memset(f, 0, sizeof(*f)); /* frees the slot and wipes the old content */
+    seL4_SetMR(0, 0);
+}
+
 int main(int argc, char *argv[])
 {
     if (argc < 2) {
@@ -161,12 +201,15 @@ int main(int argc, char *argv[])
 
         if (req_type == STORAGE_REQ_LS) {
             handle_ls();
-            reply_len = STORAGE_MAX_LS_LEN + 1;
+            reply_len = 1 + seL4_GetMR(0);
         } else if (req_type == STORAGE_REQ_CAT) {
             handle_cat();
-            reply_len = STORAGE_MAX_CONTENT_LEN + 1;
+            reply_len = (seL4_GetMR(0) == (seL4_Word) -1) ? 1 : 1 + seL4_GetMR(0);
         } else if (req_type == STORAGE_REQ_WRITE) {
             handle_write();
+            reply_len = 1;
+        } else if (req_type == STORAGE_REQ_RM) {
+            handle_rm();
             reply_len = 1;
         } else {
             seL4_SetMR(0, (seL4_Word) -1);

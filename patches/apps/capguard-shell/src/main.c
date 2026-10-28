@@ -130,6 +130,7 @@ int main(int argc, char *argv[])
                 capguard_print(console_ep, "  ls                - list files in isolated storage\n");
                 capguard_print(console_ep, "  cat <file>        - print contents of <file>\n");
                 capguard_print(console_ep, "  write <file> <t>  - write text <t> to <file>\n");
+                capguard_print(console_ep, "  rm <file>         - remove <file>\n");
             } else if (strcmp(line_buf, "whoami") == 0) {
                 capguard_print(console_ep, "capguard-shell (isolated process, no serial capability, "
                                             "talks to console+echo+storage via IPC only)\n");
@@ -156,6 +157,13 @@ int main(int argc, char *argv[])
                     capguard_printf(console_ep, "%s\n", content);
                 } else {
                     capguard_printf(console_ep, "cat: %s: no such file\n", name);
+                }
+            } else if (strncmp(line_buf, "rm ", 3) == 0) {
+                const char *name = line_buf + 3;
+                if (capguard_storage_rm(storage_ep, name)) {
+                    capguard_printf(console_ep, "removed %s\n", name);
+                } else {
+                    capguard_printf(console_ep, "rm: %s: no such file\n", name);
                 }
             } else if (strncmp(line_buf, "write ", 6) == 0) {
                 char *rest = line_buf + 6;

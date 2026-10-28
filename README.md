@@ -16,8 +16,11 @@ components talking to each other only via IPC:
 - **capguard-worker** - isolated echo utility.
 - **capguard-shell** - interactive shell (help / whoami / echo, line
   editing, command history). Has no serial capability and no
-  allocator/vka/vspace of its own - only two endpoints (console, worker),
-  granted by root at spawn time.
+  allocator/vka/vspace of its own - only three endpoints (console,
+  worker, storage), granted by root at spawn time.
+- **capguard-storage** - isolated in-memory filesystem (ls / cat /
+  write / rm). Its only capability is one endpoint; file data is
+  unreachable from every other component except through the IPC protocol.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full component layout,
 capability model, IPC protocols, and roadmap.

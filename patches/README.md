@@ -1,3 +1,5 @@
+> **Note:** this file describes the early root+worker milestone. For the current components (console, shell, storage) see ../ARCHITECTURE.md. setup.sh copies every directory under patches/apps/ automatically.
+
 # How to integrate CapGuardOS into a fresh sel4test-manifest checkout
 
 1. Clone and sync sel4test-manifest as usual (repo init/sync).

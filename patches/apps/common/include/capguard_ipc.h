@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
 
 /* Shared IPC library for CapGuardOS components. Any isolated process
  * holding an endpoint capability to capguard-console, capguard-worker,
@@ -174,13 +175,11 @@ static inline int capguard_storage_cat(seL4_CPtr storage_ep, const char *name,
 static inline int capguard_storage_write(seL4_CPtr storage_ep, const char *name,
                                           const char *content)
 {
-    size_t name_len = 0;
-    while (name[name_len] && name_len < STORAGE_MAX_NAME_LEN) {
-        name_len++;
-    }
-    size_t content_len = 0;
-    while (content[content_len] && content_len < STORAGE_MAX_CONTENT_LEN) {
-        content_len++;
+    size_t name_len = strlen(name);
+    size_t content_len = strlen(content);
+    if (name_len == 0 || name_len > STORAGE_MAX_NAME_LEN ||
+        content_len > STORAGE_MAX_CONTENT_LEN) {
+        return 0; /* fail loudly instead of silently truncating */
     }
 
     seL4_SetMR(0, STORAGE_REQ_WRITE);
@@ -195,5 +194,27 @@ static inline int capguard_storage_write(seL4_CPtr storage_ep, const char *name,
     seL4_MessageInfo_t tag = seL4_MessageInfo_new(0, 0, 0, 3 + name_len + content_len);
     seL4_Call(storage_ep, tag);
 
+    return (seL4_GetMR(0) == 0) ? 1 : 0;
+}
+
+/* RM: MR0 = STORAGE_REQ_RM, MR1 = filename length,
+ *     MR2..MR(1+namelen) = filename characters.
+ *     Reply: MR0 = 0 on success, (seL4_Word)-1 if no such file. */
+#define STORAGE_REQ_RM 4
+
+/* Returns 1 if the file was removed, 0 otherwise. */
+static inline int capguard_storage_rm(seL4_CPtr storage_ep, const char *name)
+{
+    size_t name_len = strlen(name);
+    if (name_len == 0 || name_len > STORAGE_MAX_NAME_LEN) {
+        return 0;
+    }
+    seL4_SetMR(0, STORAGE_REQ_RM);
+    seL4_SetMR(1, (seL4_Word) name_len);
+    for (size_t i = 0; i < name_len; i++) {
+        seL4_SetMR(2 + i, (seL4_Word) name[i]);
+    }
+    seL4_MessageInfo_t tag = seL4_MessageInfo_new(0, 0, 0, 2 + name_len);
+    seL4_Call(storage_ep, tag);
     return (seL4_GetMR(0) == 0) ? 1 : 0;
 }
